@@ -61,8 +61,28 @@ Agent den Graphen genutzt, aber der Bezug hier ist gering.
 7. **G** Inbound.
 8. **H** Hormon-Modul.
 
+## OpenAI-Befunde zu GPT-Live 1.1 (autoritativ, docs.openai.com, 2026-12-19)
+> **Wichtig:** GPT-Live 1.1 läuft über die **Live-API** (`v1/live/sessions`), **nicht** Realtime.
+> LiveKit-Inference bietet es nicht an (Bestätigung); es läuft über den **OpenAI-Key**.
+
+- **Zwei Teile:** (1) GPT-Live führt das Gespräch, (2) das **Backend** bearbeitet delegierte Aufgaben.
+  OpenAI sagt ausdrücklich: **Detailregeln, Geschäftsregeln und Tool-Workflows gehören ins Backend-Prompt**, nicht ins Frontend.
+- **Delegation:** *Responses delegation* (OpenAI fährt das Backend-Modell) oder *client delegation* (wir fahren es). Standard = Responses.
+- **Backend-Modell (wählbar, unabhängig von der Stimme):** Start **`gpt-6-luna`**, für komplexe Backend-Aufgaben **`gpt-6-sol`**. (Nicht der alte SDK-Default `gpt-5.6-luna`.)
+- **Preise:** aktive Session **$0,05/min**, Standby **$0,02/min**; Backend + Tools separat.
+- **Pflicht-Prompt-Gerüst (Frontend) für 1.1/1.2:** Abschnitte `Backchannel policy`, `Interruption policy`, `Delegation policy` — Wortlaut anpassen, Überschriften behalten.
+- **Turn-Steuerung:** `Interruption policy` (sofort stoppen, zuhören, nur das Neueste beantworten); bei „redet in Pausen rein" → `session.speech_eagerness = "low"`.
+- **Persönlichkeit:** Klang und Verhalten **getrennt** beschreiben; **Stimme + Instruktionen zusammen hören** (Auftrittstest); Expressivität/Tempo steuerbar.
+
+## Überarbeitete Empfehlungen
+1. **Frontend-Prompt auf das OpenAI-Gerüst umbauen** (inkl. `Backchannel policy` / `Interruption policy` / `Delegation policy`) → direkt gegen „Roboter/nur Fragen".
+2. **Detailregeln + Tool-Workflows ins Backend-Prompt verschieben** (Frontend bleibt schlank: Persona + Übergabe).
+3. **Backend-Modell setzen: `gpt-6-luna`** (Test), Alternative `gpt-6-sol` — über Responses-Delegation.
+4. **`speech_eagerness="low"`** testen (Antworten in Pausen).
+5. **Stimme:** `marin` = Standard-GPT-Live-Stimme (OpenAI nutzt sie selbst in Rezepten); Klang/Hörtest, ggf. eigene aus Aufnahme/prompt-to-voice.
+6. **RAG/Vector nur für Nicht-Fakten** (Einwand-Skripte, Branchenkontext) — freigegeben, optionaler Baustein.
+
 ## Offen / nächster Schritt
-- Backend-Modell: beste Option + Setup gegen **OpenAI-Docs** verifizieren.
-- Stimme `marin`: verifizieren (Frau? Klang?), Hörtest.
-- Grundsatzentscheidung **RAG/Vector**: ja/nein und wofür.
-- GitHub-Issues anlegen und obige Reihenfolge als `ebene:`-Labels abbilden.
+- Stimme `marin`: Frau? Klang? Hörtest mit den neuen Instruktionen.
+- Baseline-Testlauf (Szenario) festhalten.
+- GitHub-Issues anlegen (Reihenfolge unten) und als `ebene:` abbilden.
