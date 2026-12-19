@@ -11,6 +11,7 @@ dependencies = [
     "opentelemetry-sdk>=1.25",
     "opentelemetry-exporter-otlp-proto-http>=1.25",
     "livekit-plugins-openai~=1.8.13",
+    "voice-hormones",
 ]
 
 [dependency-groups]
@@ -45,3 +46,6 @@ select = ["E", "F", "I", "B", "UP", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/stepsales_agent/prompts.py" = ["E501"]
+
+[tool.uv.sources]
+voice-hormones = { path = "vendor/voice_hormones-0.3.1-py3-none-any.whl" }

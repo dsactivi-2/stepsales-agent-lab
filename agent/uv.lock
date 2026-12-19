@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "python_full_version >= '3.13'",
@@ -1335,6 +1335,7 @@ dependencies = [
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
     { name = "python-dotenv" },
+    { name = "voice-hormones" },
 ]
 
 [package.dev-dependencies]
@@ -1353,6 +1354,7 @@ requires-dist = [
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.25" },
     { name = "opentelemetry-sdk", specifier = ">=1.25" },
     { name = "python-dotenv", specifier = ">=1.0" },
+    { name = "voice-hormones", path = "vendor/voice_hormones-0.3.1-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
@@ -1425,6 +1427,20 @@ sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
 ]
+
+[[package]]
+name = "voice-hormones"
+version = "0.3.1"
+source = { path = "vendor/voice_hormones-0.3.1-py3-none-any.whl" }
+dependencies = [
+    { name = "livekit-agents" },
+]
+wheels = [
+    { filename = "voice_hormones-0.3.1-py3-none-any.whl", hash = "sha256:75a222e05f8f7ff0c0d70770aaf26f64870c66128428322067f330cd0b67cfb8" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "livekit-agents", specifier = ">=1.8.13,<2" }]
 
 [[package]]
 name = "watchfiles"
