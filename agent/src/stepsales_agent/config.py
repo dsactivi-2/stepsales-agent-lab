@@ -44,6 +44,10 @@ DEFAULT_MODELS: dict[Variant, str] = {
 # Rückfall über LiveKit Inference (STEPSALES_GPTLIVE_BACKEND=inference ohne STEPSALES_MODEL)
 INFERENCE_FALLBACK_MODEL = "openai/gpt-live-1"
 
+# Backend-Modell (Responses) fuer GPT-Live; openai-Doku: Start gpt-6-luna,
+# komplexere Backend-Aufgaben gpt-6-sol. Ueberschreibbar via STEPSALES_GPTLIVE_BACKEND_MODEL.
+DEFAULT_BACKEND_MODEL = "gpt-6-luna"
+
 # Stimmen: GPT-Live-Stimmen aus GPTLiveVoices (SDK 1.8.13), Gemini-Stimmen aus der
 # Google-Voice-Liste. Weiblich passend zur Persona; per Hörtest final festlegen.
 DEFAULT_VOICES: dict[Variant, str] = {
@@ -233,7 +237,9 @@ def load_settings() -> Settings:
         agent_name=registered_name,
         model=_env(model_key) or default_model,
         voice=_env(voice_key, DEFAULT_VOICES[variant]) or DEFAULT_VOICES[variant],
-        backend_model=_env("STEPSALES_GPTLIVE_BACKEND_MODEL"),
+        backend_model=_env("STEPSALES_GPTLIVE_BACKEND_MODEL", DEFAULT_BACKEND_MODEL)
+        if variant == "gptlive"
+        else None,
         tools_webhook_url=url,
         tools_webhook_secret=secret,
         tools_timeout_s=_env_float("STEPSALES_TOOLS_TIMEOUT_S", 8.0),
