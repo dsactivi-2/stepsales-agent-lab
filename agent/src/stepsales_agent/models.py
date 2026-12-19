@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Any
 
 from livekit.agents import inference
-from livekit.plugins import openai as openai_plugin
 
 from .config import Settings
 
@@ -25,15 +24,10 @@ def build_llm(settings: Settings, backend_instructions: str) -> Any:
     if settings.is_gptlive:
         responses_options: dict[str, Any] = {"instructions": backend_instructions}
         if settings.backend_model:
-            # sonst gilt der SDK-Default (laut Doku gpt-5.6-luna)
             responses_options["model"] = settings.backend_model
-        if settings.gptlive_backend == "openai":
-            # direkt bei OpenAI, Key aus OPENAI_API_KEY (ADR-0013); gleiche Optionen wie unten
-            return openai_plugin.realtime.GPTLiveModel(
-                model=openai_model_id(settings.model),
-                voice=settings.voice,
-                responses_options=responses_options,  # type: ignore[arg-type]
-            )
+        # GPT-Live 1.1 laeuft ueber LiveKit Inference (DuplexModel). Das OpenAI-Plugin
+        # (openai.realtime.GPTLiveModel) nutzt sonst das aeltere GPT-Live und kann 1.1
+        # nicht (LiveKit-Doc: String-Descriptor fuer 1.1 nicht unterstuetzt).
         return inference.DuplexModel(
             settings.model,
             voice=settings.voice,

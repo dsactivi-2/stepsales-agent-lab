@@ -113,20 +113,23 @@ def test_unknown_backend_refused(monkeypatch) -> None:
         load_settings()
 
 
-def test_openai_backend_builds_plugin_model(monkeypatch) -> None:
-    from livekit.plugins.openai.realtime import GPTLiveModel
+def test_gptlive_builds_duplex_model(monkeypatch) -> None:
+    # GPT-Live 1.1 laeuft ueber LiveKit Inference (DuplexModel), nicht das aeltere Plugin.
+    from livekit.agents import inference as _inference
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_SECRET", raising=False)
+    monkeypatch.setenv("LIVEKIT_API_KEY", "fiktiv-kein-echter-key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "fiktiv-kein-echtes-secret")
     settings = dataclasses.replace(
         make_settings(),
         variant="gptlive",
-        model=DEFAULT_MODELS["gptlive"],  # Produktions-Default mit Inference-Präfix
+        model=DEFAULT_MODELS["gptlive"],
         voice="marin",
         gptlive_backend="openai",
     )
     model = build_llm(settings, "backend")
-    assert isinstance(model, GPTLiveModel)
-    assert model._opts.model == "gpt-live-1.1"
+    assert isinstance(model, _inference.DuplexModel)
 
 
 def test_openai_model_id_strips_inference_prefix() -> None:
