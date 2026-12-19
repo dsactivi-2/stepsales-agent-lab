@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ python3
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
+# vendortes Hormon-Paket (voice-hormones): muss vor uv sync im Kontext liegen
+COPY vendor ./vendor
 RUN uv sync --locked --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --locked --no-dev
