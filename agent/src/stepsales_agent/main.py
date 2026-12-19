@@ -55,17 +55,18 @@ WEB_TEST_JOIN_TIMEOUT_S = 120.0
 # „Eröffne das Gespräch“ als Aufgabe angekündigt („Einen Moment, ich starte kurz“) und dabei die
 # KI-Offenlegung ausgelassen (Simulation #28). Daher: genau sagen, was der erste Satz enthält.
 OPENING_NUDGE = (
-    "{situation} Sprich jetzt sofort deinen ersten Satz, wie unter Gesprächsbeginn beschrieben: "
-    "deinen Namen, StepSales, dass du eine KI-Assistentin bist, und die Frage, ob du mit der "
-    "richtigen Person sprichst. Nichts ankündigen, nichts delegieren, nicht warten."
+    "{situation} Beginne jetzt dein Gespräch, wie unter Gesprächsbeginn beschrieben — kurz und "
+    "natürlich. Hat sich die Person schon gemeldet, geh in einem Halbsatz darauf ein. Nenne dann "
+    "deinen Namen und StepSales, sag in einem kurzen Halbsatz, dass du eine KI-Assistentin bist, "
+    "und frag, ob du mit der richtigen Person sprichst. Nichts ankündigen, nichts delegieren."
 )
 
 
 # Eingehender Anruf: Agent spricht zuerst (kein „Hallo?“ des Anrufers abwarten)
 INBOUND_NUDGE = (
-    "Ein Anrufer ist verbunden. Sprich jetzt sofort deinen ersten Satz, wie unter "
-    "Gesprächsbeginn beschrieben: Marke, deinen Namen, dass du eine KI-Assistentin bist, und die "
-    "Frage, was du für die Person tun kannst. Nichts ankündigen, nichts delegieren."
+    "Ein Anrufer ist verbunden. Melde dich jetzt kurz und natürlich, wie unter Gesprächsbeginn "
+    "beschrieben: Marke, deinen Namen, dass du eine KI-Assistentin bist, und die Frage, was du für "
+    "die Person tun kannst. Nichts ankündigen, nichts delegieren."
 )
 INBOUND_JOIN_TIMEOUT_S = 30.0
 SILENT_AFTER_ANSWER = "Die Person hat abgenommen, sagt aber nichts."
