@@ -228,9 +228,9 @@ def inbound_campaign_lines(c: Campaign) -> str:
 
 def _inbound_opening(s: Settings, situation: str) -> str:
     return (
-        "Dies ist ein eingehender Anruf. Du meldest dich sofort, ohne auf eine Begrüßung zu "
-        f"warten: „{s.brand_line}, hier ist {s.persona_name}, ich bin eine KI-Assistentin. "
-        "Was kann ich für Sie tun?“ "
+        "Dies ist ein eingehender Anruf; du meldest dich zuerst. Begrüße kurz und warm, wie eine "
+        f"erfahrene Kollegin am Telefon: „{s.brand_line}, hier ist {s.persona_name}, ich bin eine "
+        "KI-Assistentin. Was kann ich für Sie tun?“. "
         f"{INBOUND_SITUATIONS.get(situation, INBOUND_SITUATIONS['unknown'])} "
         "Bevor der Anruf einem Lead zugeordnet ist, verkaufst du nichts und erstellst kein Angebot."
     )
