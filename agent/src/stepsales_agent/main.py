@@ -25,6 +25,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     AMDCategory,
+    AMDReason,
     JobContext,
     cli,
     room_io,
@@ -514,18 +515,17 @@ def _after_detection(
     „speech playout authorization is locked“, livekit-agents 1.8.13). Meldet sich ein Mensch,
     antwortet das Modell von selbst auf dessen Begrüßung; angestoßen wird nur bei Stille.
 
-    Vor einem Upgrade des SDK prüfen (Doku „Answering machine detection“, gelesen 2026-12-17):
-    Die neuere Erkennung über mehrere Turns verlangt für ein Realtime-Modell mit eigener
-    Turn-Erkennung ``gate_replies=False`` und hält dann keine Antwort mehr zurück; den Grund
-    ``no_speech_timeout`` gibt es dort nicht mehr. Die Sperre und der Anstoß bei Stille wären
-    dann neu zu bauen (#495)."""
+    SDK 1.9.6 (#495): Die AMD hält Antworten weiterhin zurück (``gate_replies=True``,
+    Standard). Der frühere Grund ``no_speech_timeout`` heißt jetzt ``AMDReason.IDLE_TIMEOUT``
+    („stayed silent and inactive“); Stille nach Annahme stößt die Eröffnung weiterhin an."""
     logger.info("amd result", extra={"category": result.category.value, "reason": result.reason})
     if result.category in (AMDCategory.MACHINE_VM, AMDCategory.MACHINE_UNAVAILABLE):
         # Entscheidung offen, ob Nachrichten hinterlassen werden – bis dahin: auflegen
         technical.update(outcome="voicemail", reason=f"Mailbox erkannt ({result.reason})")
         ctx.shutdown("voicemail")
         return False
-    if result.category == AMDCategory.UNCERTAIN and result.reason == "no_speech_timeout":
+    # livekit-agents 1.9.6: der frühere Grund "no_speech_timeout" heißt jetzt AMDReason.IDLE_TIMEOUT
+    if result.category == AMDCategory.UNCERTAIN and result.reason == AMDReason.IDLE_TIMEOUT:
         # Person schweigt nach Annahme -> Agent eröffnet
         session.generate_reply(instructions=OPENING_NUDGE.format(situation=SILENT_AFTER_ANSWER))
     return True

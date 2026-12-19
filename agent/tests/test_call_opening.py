@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import pytest
 from livekit import rtc
-from livekit.agents import AMDCategory
-from livekit.agents.voice.amd.classifier import AMDPredictionEvent
+from livekit.agents import AMDCategory, AMDReason
+from livekit.agents.voice.amd import AMDPredictionEvent
 
 from stepsales_agent import main
 from stepsales_agent.main import (
@@ -37,9 +37,11 @@ class FakeSession:
         self.nudges.append(instructions)
 
 
-def prediction(category: AMDCategory, reason: str, transcript: str = "") -> AMDPredictionEvent:
+def prediction(category: AMDCategory, reason: str = "", transcript: str = "") -> AMDPredictionEvent:
+    # 1.9.6: reason ist ein AMDReason; "no_speech_timeout" entspricht IDLE_TIMEOUT, sonst PREDICTION
+    amd_reason = AMDReason.IDLE_TIMEOUT if reason == "no_speech_timeout" else AMDReason.PREDICTION
     return AMDPredictionEvent(
-        speech_duration=0.0, category=category, reason=reason, transcript=transcript, delay=0.0
+        speech_duration=0.0, category=category, reason=amd_reason, transcript=transcript, delay=0.0
     )
 
 
