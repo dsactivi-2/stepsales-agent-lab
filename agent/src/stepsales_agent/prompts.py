@@ -266,6 +266,20 @@ def _opening(ctx: CallContext, s: Settings) -> str:
     )
 
 
+# #360 + GPT-Live-Delegation: Das Voice-Modell sieht die Tools nicht, die Lage meldet das
+# Backend-Modell. Damit auch emotionale Turns delegiert werden, hier eine explizite Erinnerung.
+HORMONE_DELEGATE_VOICE = (
+    "- Zusätzlich zur eigenen Reaktion: Lass die Gesprächslage auch bei einer schlimmen Nachricht "
+    "(Todesfall, Unfall, schwere Krankheit) und bei jeder deutlichen Änderung melden – selbst wenn du "
+    "schon passend antwortest. Im Zweifel früher melden als später.\n"
+)
+HORMONE_DELEGATE_BACKEND = (
+    "\nZusätzlich: Ruf update_hormones auch dann auf, wenn die Gesprächsagentin die Lage nur andeutet "
+    "oder übergeht – besonders bei einer schlimmen Nachricht (schlechte_nachricht), auch wenn sonst "
+    "nichts zu tun ist. Im Zweifel melden."
+)
+
+
 def voice_instructions(
     ctx: CallContext,
     s: Settings,
@@ -286,7 +300,9 @@ def voice_instructions(
         strategy = campaign_block(ctx.campaign, ctx.signals)
         product = "Was du in diesem Anruf anbietest, steht im Abschnitt „Kampagne“ weiter unten."
     # #360: nur mit eingeschaltetem Hormon-Modul; sonst bleibt der Prompt Zeichen für Zeichen gleich
-    hormone_part = VOICE_SECTION.lstrip("\n") + "\n" if ctx.hormones_enabled else ""
+    hormone_part = (
+        VOICE_SECTION.lstrip("\n") + "\n" + HORMONE_DELEGATE_VOICE if ctx.hormones_enabled else ""
+    )
     return f"""# Rolle
 Du bist {s.persona_name}, erfahrene B2B-Vertriebsberaterin bei {s.company_name} und eine KI-Assistentin.
 {s.company_name} ist eine Marke der {s.company_owner}; Vertragspartner und Rechnungssteller ist die {s.company_owner}.
@@ -424,7 +440,7 @@ INBOUND_TOOLS = """Eingehende Anrufe (nur Inbound-Agent):
 def backend_instructions(s: Settings, *, hormones: bool = False) -> str:
     """Anweisungen für das Backend-Modell; ``hormones`` hängt das Hormon-Modul an (#360)."""
     text = (INBOUND_TOOLS if s.is_inbound else "") + _backend_core(s)
-    return text + backend_section() if hormones else text
+    return text + backend_section() + HORMONE_DELEGATE_BACKEND if hormones else text
 
 
 def _backend_core(s: Settings) -> str:
