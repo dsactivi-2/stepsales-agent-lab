@@ -1,0 +1,387 @@
+"""Der Verkaufsagent: Instruktionen + Tools. Kennt kein Modell – das setzt die Session.
+
+Tools liefern Fakten (kompaktes dict), nie fertige Sätze. Preise, Rabattgrenzen, IDs und
+Status entscheidet n8n; der Agent schickt nur, was im Gespräch gesagt wurde.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from livekit.agents import Agent, RunContext, function_tool
+from livekit.agents.beta.tools import EndCallTool
+from livekit.agents.llm import ToolError
+
+from .hormones import HormoneController, HormoneState
+from .n8n_client import ToolRejected, ToolsClient, ToolsUnavailable
+
+logger = logging.getLogger("stepsales.agent")
+
+Level = Literal["high", "medium", "low"]
+Outcome = Literal[
+    "closed",
+    "second_appointment_booked",
+    "offer_promised",
+    "material_promised",
+    "callback_agreed",
+    "no_fit",
+    "no_interest",
+    "dnc_requested",
+    "wrong_person",
+]
+Objection = Literal[
+    "price", "timing", "trust", "authority", "existing_provider", "no_need", "other", "none"
+]
+
+
+UNAVAILABLE_MESSAGE = (
+    "System gerade nicht erreichbar. Nichts wurde gespeichert oder gesendet. "
+    "Sag das offen und biete an, es per Mail nachzuholen."
+)
+
+
+@dataclass
+class CallState:
+    """Autoritativer Sitzungszustand (Code-seitig, nicht vom Modell)."""
+
+    outcome_logged: bool = False
+    outcome: str | None = None
+    offer_ids: list[str] = field(default_factory=list)
+    tool_failures: int = 0
+    # nur Inbound: geprüfte Kampagnen-ID nach der Zuordnung (Session Tag am Ende, #327)
+    campaign_id: str | None = None
+    # #360: Zustand des Hormon-Moduls, nur wenn eingeschaltet (Session Tags am Ende)
+    hormones: HormoneState | None = None
+
+
+class SalesAgent(Agent):
+    def __init__(
+        self,
+        *,
+        instructions: str,
+        tools_client: ToolsClient,
+        state: CallState,
+        llm: Any = None,
+        hormones: HormoneController | None = None,
+    ) -> None:
+        kwargs: dict[str, Any] = {}
+        if llm is not None:
+            kwargs["llm"] = llm
+        # #360: Tool nur mit eingeschaltetem Hormon-Modul; sonst bleiben die Tools wie bisher
+        extra_tools = [hormones.tool()] if hormones is not None else []
+        super().__init__(
+            instructions=instructions,
+            tools=[
+                *extra_tools,
+                EndCallTool(
+                    # Raum wird im Shutdown-Callback gelöscht (jede Exit-Route).
+                    delete_room=False,
+                    # GPT-Live spricht während des Tool-Calls; None beendet nach dem Turn.
+                    end_instructions=None,
+                    ignore_on_enter=True,
+                    extra_description=(
+                        "Nur nach log_call_outcome und nach der Verabschiedung aufrufen."
+                    ),
+                ),
+            ],
+            **kwargs,
+        )
+        self._client = tools_client
+        self._state = state
+        if hormones is not None:
+            hormones.bind(self)
+            state.hormones = hormones.state
+
+    async def _call(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not getattr(self._client, "lead_id", "x"):
+            # Inbound: Verkaufs-Tools erst nach Zuordnung des Anrufers (ADR-0021)
+            raise ToolError(
+                "Der Anrufer ist noch keinem Lead zugeordnet. Erst Firma und Namen klären und "
+                "den Anruf zuordnen oder einen neuen Lead anlegen lassen."
+            )
+        try:
+            return await self._client.call(tool, args)
+        except ToolRejected as exc:
+            # fachliche Ablehnung: Fakt für das Modell, kein Absturz
+            raise ToolError(f"abgelehnt ({exc.code}): {exc.message}") from exc
+        except ToolsUnavailable as exc:
+            self._state.tool_failures += 1
+            logger.warning("tool unavailable", extra={"tool": tool})
+            raise ToolError(UNAVAILABLE_MESSAGE) from exc
+
+    @function_tool
+    async def get_packages(self, context: RunContext) -> dict[str, Any]:
+        """Lädt die aktiven Multiposting-Pakete mit Leistungen, Portalen, Laufzeit, Listenpreis
+        (EUR netto) und maximal erlaubtem Rabatt. Vor jeder Paketempfehlung oder Preisnennung
+        aufrufen."""
+        return await self._call("get_packages", {})
+
+    @function_tool
+    async def kanaele_empfehlen(
+        self,
+        context: RunContext,
+        branche: str,
+        region: str,
+        dringlichkeit: str = "mittel",
+        budget: float | None = None,
+    ) -> dict[str, Any]:
+        """Empfiehlt höchstens drei passende Kanäle aus dem Katalog mit Laufzeit, Preis
+        (EUR netto), Pitch und Begründung. Nur aufrufen, wenn die Anweisungen den Katalog
+        nennen, und erst nach der Qualifizierung. Preise nur aus diesem Ergebnis nennen.
+
+        Args:
+            branche: Branche oder Stellenart, z. B. "Pflege" oder "Bürokraft".
+            region: Ort oder Region der Stelle, z. B. "Nürnberg".
+            dringlichkeit: niedrig, mittel oder hoch.
+            budget: Budget in EUR netto, nur wenn genannt.
+        """
+        dringlichkeit = (dringlichkeit or "mittel").strip().lower()
+        if dringlichkeit not in ("niedrig", "mittel", "hoch"):
+            raise ToolError("dringlichkeit muss niedrig, mittel oder hoch sein")
+        if budget is not None and budget <= 0:
+            raise ToolError("budget muss positiv sein")
+        args: dict[str, Any] = {
+            "branche": branche,
+            "region": region,
+            "dringlichkeit": dringlichkeit,
+        }
+        if budget is not None:
+            args["budget"] = budget
+        return await self._call("kanaele_empfehlen", args)
+
+    @function_tool
+    async def qualify_lead(
+        self,
+        context: RunContext,
+        active_hiring: bool | None = None,
+        roles_hiring_for: list[str] | None = None,
+        number_of_roles: int | None = None,
+        urgency: Level | None = None,
+        timeline: str | None = None,
+        current_channels: str | None = None,
+        budget_signal: Literal["open", "approved", "unclear", "no_budget"] | None = None,
+        interest_level: Level | None = None,
+        decision_role: Literal["decision_maker", "influencer", "unknown"] | None = None,
+        contact_name: str | None = None,
+        contact_role: str | None = None,
+    ) -> dict[str, Any]:
+        """Speichert, was im Gespräch über Bedarf und Person gesagt wurde. Nur Felder angeben,
+        die die Person genannt hat; nicht Genanntes weglassen (bleibt unverändert).
+
+        Args:
+            active_hiring: Sucht die Firma aktuell Personal?
+            roles_hiring_for: Genannte offene Stellen.
+            number_of_roles: Anzahl offener Stellen, falls genannt.
+            urgency: Wie dringend die Besetzung ist.
+            timeline: Zeitrahmen in den Worten der Person, z. B. "in zwei Wochen".
+            current_channels: Bisher genutzte Kanäle/Portale.
+            budget_signal: Budget-Aussage der Person.
+            interest_level: Interesse an zusätzlicher Reichweite.
+            decision_role: Entscheidet die Person selbst?
+            contact_name: Name der Person, falls korrigiert oder neu.
+            contact_role: Funktion der Person.
+        """
+        return await self._call(
+            "qualify_lead",
+            {
+                "active_hiring": active_hiring,
+                "roles_hiring_for": roles_hiring_for,
+                "number_of_roles": number_of_roles,
+                "urgency": urgency,
+                "timeline": timeline,
+                "current_channels": current_channels,
+                "budget_signal": budget_signal,
+                "interest_level": interest_level,
+                "decision_role": decision_role,
+                "contact_name": contact_name,
+                "contact_role": contact_role,
+            },
+        )
+
+    @function_tool
+    async def create_offer(
+        self,
+        context: RunContext,
+        package_id: str | None = None,
+        kanal_ids: list[str] | None = None,
+        discount_percent: float = 0,
+        discount_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Erstellt ein Angebot, dem die Person zugestimmt hat: entweder für ein Paket
+        oder für ein bis drei Kanäle aus kanaele_empfehlen. Liefert offer_id, Endpreis
+        und Gültigkeit. Der Endpreis wird vom System berechnet.
+
+        Args:
+            package_id: Paket-ID aus get_packages, z. B. MULTI_M. Nicht zusammen mit kanal_ids.
+            kanal_ids: Ein bis drei kanal_id aus kanaele_empfehlen. Nicht zusammen mit package_id.
+            discount_percent: Rabatt in Prozent, nur wenn im Gespräch angeboten; sonst 0.
+            discount_reason: Pflicht bei Rabatt, z. B. "Entscheidung diese Woche".
+        """
+        if bool(package_id) == bool(kanal_ids):
+            raise ToolError("Genau eines angeben: package_id oder kanal_ids")
+        if kanal_ids and (len(kanal_ids) > 3 or len(set(kanal_ids)) != len(kanal_ids)):
+            raise ToolError("kanal_ids: ein bis drei verschiedene Kanäle")
+        if discount_percent < 0:
+            raise ToolError("discount_percent darf nicht negativ sein")
+        if discount_percent > 0 and not discount_reason:
+            raise ToolError("Bei Rabatt ist discount_reason Pflicht")
+        data = await self._call(
+            "create_offer",
+            {
+                **({"kanal_ids": list(kanal_ids)} if kanal_ids else {"package_id": package_id}),
+                "discount_percent": discount_percent,
+                "discount_reason": discount_reason,
+            },
+        )
+        offer_id = data.get("offer_id")
+        if isinstance(offer_id, str):
+            self._state.offer_ids.append(offer_id)
+        return data
+
+    @function_tool
+    async def send_followup(
+        self,
+        context: RunContext,
+        email: str,
+        followup_type: Literal["offer", "recap", "material"],
+        offer_id: str | None = None,
+        summary: str | None = None,
+        agreed_next_contact: str | None = None,
+    ) -> dict[str, Any]:
+        """Sendet eine Mail an die im Gespräch bestätigte Adresse.
+
+        Args:
+            email: Von der Person bestätigte E-Mail-Adresse.
+            followup_type: 'offer' (Angebot, braucht offer_id), 'recap' (Zusammenfassung)
+                oder 'material' (Paketinfos).
+            offer_id: Aus create_offer, nur bei 'offer'.
+            summary: Kurze Zusammenfassung des Gesprächs für 'recap'.
+            agreed_next_contact: Vereinbarter nächster Kontakt in Worten der Person.
+        """
+        if followup_type == "offer" and not offer_id:
+            raise ToolError("Für ein Angebot zuerst create_offer aufrufen (offer_id fehlt)")
+        return await self._call(
+            "send_followup",
+            {
+                "email": email,
+                "followup_type": followup_type,
+                "offer_id": offer_id,
+                "summary": summary,
+                "agreed_next_contact": agreed_next_contact,
+            },
+        )
+
+    @function_tool
+    async def schedule_second_call(
+        self,
+        context: RunContext,
+        start_iso: str,
+        topic: str,
+        email: str | None = None,
+    ) -> dict[str, Any]:
+        """Trägt einen mit der Person vereinbarten Zweittermin ein.
+
+        Args:
+            start_iso: Beginn in Europe/Berlin, ISO 8601, z. B. 2026-12-01T10:30:00+01:00.
+            email: Bestätigte E-Mail für die Terminbestätigung, falls gewünscht.
+            topic: Pflicht. Worum es im Zweittermin geht und wo das Erstgespräch stand.
+        """
+        return await self._call(
+            "schedule_second_call", {"start_iso": start_iso, "email": email, "topic": topic}
+        )
+
+    @function_tool
+    async def save_billing_address(
+        self,
+        context: RunContext,
+        company_name: str,
+        street: str,
+        postal_code: str,
+        city: str,
+        confirmed: bool,
+    ) -> dict[str, Any]:
+        """Speichert die Rechnungsanschrift, nachdem die Person sie bestätigt hat. Vor
+        send_payment_link aufrufen.
+
+        Args:
+            company_name: Vollständiger Firmenname mit Rechtsform, wie er auf der Rechnung
+                stehen soll.
+            street: Straße und Hausnummer.
+            postal_code: Postleitzahl, fünf Ziffern.
+            city: Ort.
+            confirmed: Nur true, wenn die Anschrift vorgelesen und von der Person bestätigt
+                wurde.
+        """
+        if confirmed is not True:
+            raise ToolError(
+                "Anschrift ist nicht bestätigt – erst vorlesen und bestätigen lassen, "
+                "dann mit confirmed=true speichern"
+            )
+        return await self._call(
+            "save_billing_address",
+            {
+                "company_name": company_name,
+                "street": street,
+                "postal_code": postal_code,
+                "city": city,
+                "confirmed": True,
+            },
+        )
+
+    @function_tool
+    async def send_payment_link(
+        self, context: RunContext, offer_id: str, email: str
+    ) -> dict[str, Any]:
+        """Sendet den Zahlungslink zu einem Angebot nach ausdrücklicher Kaufzusage.
+
+        Args:
+            offer_id: Aus create_offer in diesem Gespräch.
+            email: Von der Person bestätigte E-Mail-Adresse.
+        """
+        if offer_id not in self._state.offer_ids:
+            raise ToolError("Unbekannte offer_id – zuerst create_offer in diesem Gespräch")
+        return await self._call("send_payment_link", {"offer_id": offer_id, "email": email})
+
+    @function_tool
+    async def log_call_outcome(
+        self,
+        context: RunContext,
+        outcome: Outcome,
+        summary: str,
+        next_step: str | None = None,
+        objection_type: Objection = "none",
+        interest_level: Level | None = None,
+        callback_iso: str | None = None,
+        confidence: Level = "medium",
+    ) -> dict[str, Any]:
+        """Speichert das Gesprächsergebnis. Genau einmal am Ende, vor end_call.
+
+        Args:
+            outcome: Ergebnis des Gesprächs.
+            summary: 1-3 Sätze, was besprochen wurde.
+            next_step: Vereinbarter nächster Schritt.
+            objection_type: Hauptsächlicher Einwand.
+            interest_level: Interesse am Ende des Gesprächs.
+            callback_iso: Vereinbarter Rückruf in Europe/Berlin, falls vereinbart. Genaue Zeit
+                als ISO 8601 (2026-12-09T14:30:00+01:00), nur Tag als 2026-12-09, nur Woche
+                als 2026-W50. Ohne konkrete Angabe weglassen.
+            confidence: Wie sicher die Einschätzung ist.
+        """
+        data = await self._call(
+            "log_call_outcome",
+            {
+                "outcome": outcome,
+                "summary": summary,
+                "next_step": next_step,
+                "objection_type": objection_type,
+                "interest_level": interest_level,
+                "callback_iso": callback_iso,
+                "confidence": confidence,
+            },
+        )
+        # erst nach bestätigtem Schreiben als erledigt markieren
+        self._state.outcome_logged = True
+        self._state.outcome = outcome
+        return data

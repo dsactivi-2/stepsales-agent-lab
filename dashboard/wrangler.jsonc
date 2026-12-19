@@ -1,0 +1,46 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "stepsales-dashboard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-20",
+  "compatibility_flags": ["nodejs_compat"],
+  // Erreichbar nur unter der eigenen Domain; dort steht Cloudflare Access davor.
+  // workers.dev und Vorschau-Adressen wären zusätzliche Hostnamen ohne eigene Access-Anwendung.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "vc.activi.io", "custom_domain": true }],
+  "assets": {
+    "directory": "./public/",
+    "binding": "ASSETS",
+    // Der Worker prüft die Anmeldung, bevor irgendeine Datei ausgeliefert wird.
+    "run_worker_first": true
+  },
+  "vars": {
+    // Keine Geheimnisse: Base-ID und Airtable-Adresse stehen auch in airtable/schema.md.
+    "AIRTABLE_BASE_ID": "appLXW1HK6fe213yO", // gitleaks:allow (Base-ID, kein Schlüssel)
+    "AIRTABLE_API_URL": "https://api.airtable.com",
+    "CACHE_TTL_SECONDS": "60",
+    // Stufe 2 (#67): n8n-Adresse ist kein Geheimnis. Schlüssel N8N_API_KEY, APIFY_TOKEN und
+    // STRIPE_API_KEY sind optionale Secrets; fehlt einer, zeigt die Karte "nicht eingerichtet".
+    "N8N_API_URL": "https://n8n.activi.io",
+    // LiveKit-Projekt stepsalesv2 (kein Geheimnis). Schlüssel: Secrets LIVEKIT_API_KEY, LIVEKIT_API_SECRET.
+    "LIVEKIT_URL": "https://stepsalesv2-walghbs5.livekit.cloud",
+    // Nur StepSales-Workflows zeigen; auf derselben n8n-Instanz laufen auch andere Projekte.
+    "N8N_NAME_PREFIX": "StepSales",
+    // Bleibt hier immer "false". Nur .dev.vars darf es lokal auf "true" setzen.
+    "DEV_NO_AUTH": "false"
+  },
+  // Transkript-Ablage (#483): privater Bucket in der EU-Jurisdiktion, nur lesend benutzt. Der Bucket muss vor dem
+  // Deploy bestehen (docs/runbooks/dashboard.md). Geschrieben wird von n8n, nicht von diesem Worker.
+  "r2_buckets": [{ "binding": "TRANSCRIPTS", "bucket_name": "stepsales-transkripte", "jurisdiction": "eu" }],
+  // Werte setzt der Owner beim Deploy mit `wrangler secret put` (docs/runbooks/dashboard.md).
+  "secrets": {
+    "required": ["AIRTABLE_TOKEN", "TEAM_DOMAIN", "POLICY_AUD", "ALLOWED_EMAILS"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 },
+    "issues": { "enabled": true }
+  }
+}

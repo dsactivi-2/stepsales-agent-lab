@@ -1,0 +1,1979 @@
+// GENERATED FROM n8n/workflows/templates/anzeigentext-nachtragen.template.ts – do not edit src/anzeigentext-nachtragen.ts by hand.
+// Regenerate: python n8n/workflows/scripts/gen_lead_quellen.py  (embeds lib/lead-core.js and lib/backfill-core.js).
+//
+// "StepSales – Anzeigentext nachtragen (einmalig)" (#149, ADR-0023). Manual only, one-off.
+// Reads the stored Apify results of the lead runs (no new Actor run), maps them with lead-core
+// (same logic as "Lead-Quellen") and fills empty fields in Stellenanzeigen and Firmen.
+// Default NUR_ZAEHLEN = true: counts only, writes nothing. Never overwrites a filled field.
+import { workflow, node, trigger, newCredential, expr, sticky } from '@n8n/workflow-sdk';
+
+const BASE = { __rl: true, mode: 'id', value: 'appLXW1HK6fe213yO', cachedResultName: 'StepSales' };
+const T_FIRMEN = { __rl: true, mode: 'id', value: 'tbl2TL3aK8ttn5hGe', cachedResultName: 'Firmen' };
+const T_ANZEIGEN = { __rl: true, mode: 'id', value: 'tblEVbozkKuuTfN13', cachedResultName: 'Stellenanzeigen' };
+const AT = { airtableTokenApi: newCredential('StepSales Airtable') };
+const APIFY = { apifyApi: newCredential('Apify account') };
+const ID_MATCH = { mappingMode: 'autoMapInputData', value: {}, matchingColumns: ['id'], schema: [{ id: 'id', displayName: 'id', required: false, defaultMatch: true, display: true, type: 'string', readOnly: true, removed: false }] };
+const OP_IS_AD = { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, conditions: [{ leftValue: expr('{{ $json._op }}'), rightValue: 'anzeige', operator: { type: 'string', operation: 'equals' } }], combinator: 'and' } };
+const OP_IS_FIRM = { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, conditions: [{ leftValue: expr('{{ $json._op }}'), rightValue: 'firma', operator: { type: 'string', operation: 'equals' } }], combinator: 'and' } };
+const OP_IS_SUMMARY = { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, conditions: [{ leftValue: expr('{{ $json._op }}'), rightValue: 'summary', operator: { type: 'string', operation: 'equals' } }], combinator: 'and' } };
+const STRIP_OP = 'return $input.all().map((i) => { const j = Object.assign({}, i.json); delete j._op; return { json: j }; });';
+
+const PRE = `// StepSales lead core (T4, ADR-0015, docs/lead-intelligence/LEAD_DATA_CONTRACT.md).
+// Pure functions, no I/O, no dependencies (DateTime optional). Pasted at the top of n8n Code
+// nodes (adapters / dedupe) and unit-tested from agent/tests/test_lead_core.py.
+// Plain JS on purpose: n8n Code nodes run JavaScript, and the test runner executes it as is.
+
+const LEAD_CORE_VERSION = '2026-12-18.10';
+const SOURCES = ['stellenanzeigen', 'stepstone', 'indeed'];
+
+const UMLAUT = { 'ä': 'ae', 'ö': 'oe', 'ü': 'ue', 'ß': 'ss' };
+// Legal forms and filler words removed from the company key (order matters: long forms first).
+const LEGAL_FORM_PATTERNS = [
+  /gmbh\\s*&\\s*co\\.?\\s*kgaa/g, /gmbh\\s*&\\s*co\\.?\\s*kg/g, /ug\\s*\\(haftungsbeschr(?:ae|ä)nkt\\)\\s*&\\s*co\\.?\\s*kg/g,
+  /ug\\s*\\(haftungsbeschr(?:ae|ä)nkt\\)/g, /\\be\\.\\s?k\\.(?=\\s|$)/g, /\\be\\.\\s?v\\.(?=\\s|$)/g, /\\bpartg\\s?mbb\\b/g,
+];
+const LEGAL_WORDS = /\\b(gmbh|mbh|ag|kg|kgaa|ohg|ug|gbr|se|ek|ev|partg|co|und|gruppe|group|holding|deutschland|germany)\\b/g;
+const LEGAL_FORM_DETECT = [
+  ['GmbH & Co. KG', /gmbh\\s*&\\s*co\\.?\\s*kg/i], ['KGaA', /\\bkgaa\\b/i], ['UG', /\\bug\\b/i], ['GmbH', /\\bgmbh\\b/i],
+  ['AG', /\\bag\\b/i], ['SE', /\\bse\\b/i], ['OHG', /\\bohg\\b/i], ['KG', /\\bkg\\b/i], ['e.K.', /\\be\\.\\s?k\\./i], ['e.V.', /\\be\\.\\s?v\\./i], ['GbR', /\\bgbr\\b/i],
+];
+// D6: only German-language postings. Cheap stop-word heuristic on title + text.
+const DE_WORDS = ['und', 'der', 'die', 'das', 'mit', 'für', 'wir', 'sie', 'ihre', 'ihr', 'eine', 'einen', 'zur', 'bei', 'im', 'von', 'auf', 'stellenangebot', 'mitarbeiter', 'kaufmann', 'kauffrau', 'sachbearbeiter', 'buchhalter'];
+const EN_WORDS = ['and', 'the', 'with', 'for', 'we', 'you', 'your', 'our', 'are', 'of', 'to', 'in', 'job', 'team', 'experience', 'skills', 'manager'];
+
+// Control, zero-width and line/paragraph-separator characters become a space. Uses char codes
+// instead of unicode escapes on purpose: escapes got turned into raw characters via the n8n API.
+function cleanText(v) {
+  let s = '';
+  for (const ch of String(v == null ? '' : v)) {
+    const c = ch.charCodeAt(0);
+    s += (c < 32 || c === 127 || (c >= 0x200b && c <= 0x200f) || c === 0x2028 || c === 0x2029) ? ' ' : ch;
+  }
+  return s.replace(/\\s+/g, ' ').trim();
+}
+
+function foldUmlauts(s) {
+  return String(s).toLowerCase().replace(/[äöüß]/g, (c) => UMLAUT[c]);
+}
+
+function companyKey(name) {
+  let s = foldUmlauts(cleanText(name)).replace(/\\(.*?\\)/g, ' ');
+  for (const re of LEGAL_FORM_PATTERNS) s = s.replace(re, ' ');
+  s = s.replace(/&/g, ' ').replace(/[^a-z0-9]+/g, ' ').replace(LEGAL_WORDS, ' ').replace(/[^a-z0-9]+/g, '');
+  return s.length >= 3 ? s : '';
+}
+
+function legalForm(name) {
+  const n = cleanText(name);
+  for (const [form, re] of LEGAL_FORM_DETECT) if (re.test(n)) return form;
+  return '';
+}
+
+function normPhone(p) {
+  let d = String(p == null ? '' : p).replace(/\\(0\\)/g, '').replace(/[^\\d+]/g, '');
+  if (d.startsWith('0049')) d = '+49' + d.slice(4);
+  // #533: "+49 030 …": trunk 0 after the country code is dropped.
+  if (d.startsWith('+490')) d = '+49' + d.slice(4);
+  else if (d.startsWith('00')) d = '+' + d.slice(2);
+  else if (d.startsWith('0')) d = '+49' + d.slice(1);
+  return /^\\+[1-9]\\d{6,14}$/.test(d) ? d : '';
+}
+
+// #515: numbers the dialer may call. Only German numbers (+49) and never special services:
+// premium rate, shared cost, toll-free hotlines, directory enquiries, emergency and test ranges.
+// The same list is in dispatcher.ts (Select calls) and agent/src/stepsales_agent/call_context.py;
+// agent/tests/test_phone_rules.py keeps the three in step.
+const BLOCKED_PHONE_PREFIXES = ['+490', '+49110', '+49112', '+49115', '+49116', '+49118', '+4912', '+49137', '+49138', '+49180', '+49181', '+4919', '+49310', '+49311', '+49700', '+49800', '+49900'];
+
+function dialablePhone(p) {
+  const e = normPhone(p);
+  if (!e.startsWith('+49')) return '';
+  return BLOCKED_PHONE_PREFIXES.some((x) => e.startsWith(x)) ? '' : e;
+}
+
+function normDomain(url) {
+  const s = cleanText(url).toLowerCase();
+  if (!s) return '';
+  const m = s.match(/^(?:[a-z]+:\\/\\/)?(?:www\\.)?([a-z0-9.-]+\\.[a-z]{2,})(?:[:/?#]|$)/);
+  if (!m) return '';
+  const host = m[1];
+  // Job boards are not company domains.
+  if (/(^|\\.)(stepstone|indeed|stellenanzeigen|meinestadt|kimeta|arbeitsagentur|linkedin|xing)\\.[a-z]+$/.test(host)) return '';
+  return host;
+}
+
+function normPostalCode(v) {
+  const m = cleanText(v).match(/\\b(\\d{5})\\b/);
+  return m ? m[1] : '';
+}
+
+// ---- #149: ad text, address text, domain from the ad's e-mail address ----
+
+// Airtable long text holds 100,000 characters; keep headroom.
+const POSTING_TEXT_MAX = 95000;
+const ADDRESS_TEXT_MAX = 250;
+// Mailbox providers: an address there says nothing about the company's own domain.
+const FREEMAIL_DOMAINS = ['gmail.com', 'googlemail.com', 'gmx.de', 'gmx.net', 'gmx.at', 'gmx.ch', 'web.de', 't-online.de', 'outlook.com', 'outlook.de', 'hotmail.com', 'hotmail.de', 'live.com', 'live.de', 'msn.com', 'yahoo.com', 'yahoo.de', 'icloud.com', 'me.com', 'aol.com', 'freenet.de', 'arcor.de', 'online.de', 'mail.de', 'email.de', 'posteo.de', 'mailbox.org', 'proton.me', 'protonmail.com', 'bluewin.ch'];
+
+// Like cleanText, but keeps line breaks (for the stored ad text). Runs of empty lines collapse to one.
+function cleanMultiline(v) {
+  const out = [];
+  for (const line of String(v == null ? '' : v).replace(/\\r\\n?/g, '\\n').split('\\n').map(cleanText)) {
+    if (line || (out.length && out[out.length - 1])) out.push(line);
+  }
+  while (out.length && !out[out.length - 1]) out.pop();
+  return out.join('\\n');
+}
+
+// Domain of the ad's e-mail address, as a fallback for a missing company website (owner decision
+// 2026-12-06). Empty for mailbox providers and job boards. Never a company match key: one
+// recruiter address can stand for several companies.
+function emailDomain(email) {
+  const m = cleanText(email).toLowerCase().match(/^[^@\\s]+@([a-z0-9.-]+\\.[a-z]{2,})$/);
+  if (!m) return '';
+  const host = normDomain(m[1]);
+  return host && !FREEMAIL_DOMAINS.includes(host) ? host : '';
+}
+
+// Splits a source address text. A street is only returned when a 5-digit postal code follows it
+// in the same text, so street, postal code and city always come from one string.
+function parseAddress(text) {
+  const out = { street: '', postal_code: '', city: '' };
+  const t = cleanText(text).replace(/[,\\s]+(deutschland|germany)\\s*$/i, '');
+  if (!t) return out;
+  const m = t.match(/^(.*?)[,\\s]*\\b(\\d{5})\\s+([^,]+)/);
+  if (m) {
+    let street = m[1].replace(/[,\\s]+$/, '').trim();
+    // Some items repeat the street without a separator ("Xstr. 1Xstr. 1").
+    const half = street.length / 2;
+    if (street && street.length % 2 === 0 && street.slice(0, half) === street.slice(half)) street = street.slice(0, half);
+    out.street = street;
+    out.postal_code = m[2];
+    out.city = m[3].trim();
+    return out;
+  }
+  if (!/\\d/.test(t)) out.city = t.split(',')[0].trim();
+  return out;
+}
+
+function toIsoDate(v) {
+  const t = cleanText(v);
+  if (!t) return '';
+  const de = t.match(/^(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})/);
+  if (de) return de[3] + '-' + de[2].padStart(2, '0') + '-' + de[1].padStart(2, '0');
+  const iso = t.match(/^(\\d{4})-(\\d{2})-(\\d{2})/);
+  return iso ? iso[1] + '-' + iso[2] + '-' + iso[3] : '';
+}
+
+function detectLanguage(text) {
+  const de = DE_WORDS.map(foldUmlauts);
+  let deHits = 0;
+  let enHits = 0;
+  for (const w of foldUmlauts(cleanText(text)).split(/[^a-z]+/).filter(Boolean)) {
+    if (de.includes(w)) deHits += 1;
+    if (EN_WORDS.includes(w)) enHits += 1;
+  }
+  // #299 (Entscheidung Adel, A): ein Umlaut zählt nur einfach; ein deutscher Ortsname macht eine englische Anzeige nicht deutsch.
+  if (/\\(m\\/w\\/d\\)|\\(w\\/m\\/d\\)|\\(m\\/w\\/x\\)/i.test(String(text))) deHits += 2;
+  // Ein Umlaut verstärkt nur ein vorhandenes deutsches Signal (Wörter, (m/w/d)); allein entscheidet er nichts,
+  // weil ein deutscher Ortsname auch in englischen Anzeigen steht (#299, Graphify #318).
+  if (deHits > 0 && /[äöüß]/i.test(String(text))) deHits += 1;
+  if (deHits === 0 && enHits === 0) return '';
+  return deHits >= enHits ? 'de' : 'en';
+}
+
+// Maps one adapter item to a RawPosting (contract §1). Returns { posting, errors }.
+function normalizePosting(item, ctx) {
+  const o = item || {};
+  const pick = (keys) => { for (const k of keys) { const v = o[k]; if (v !== undefined && v !== null && cleanText(v) !== '') return cleanText(v); } return ''; };
+  const errors = [];
+  const source = cleanText(ctx && ctx.source);
+  if (!SOURCES.includes(source)) errors.push('source_not_permitted');
+  const url = pick(['source_url', 'url', 'jobUrl', 'link']);
+  const id = pick(['id', 'jobId', 'job_id', 'jobkey']);
+  const title = pick(['title', 'jobTitle', 'position']);
+  const company = pick(['company', 'companyName', 'company_name', 'employer']);
+  const text = pick(['description', 'descriptionText', 'text']);
+  if (!url) errors.push('source_url_missing');
+  if (!title) errors.push('title_missing');
+  if (!company) errors.push('company_missing');
+  const language = detectLanguage(title + ' ' + text);
+  const postalCode = normPostalCode(pick(['postalCode', 'postal_code', 'zip', 'zipCode', 'location']));
+  const addressText = pick(['location']).slice(0, ADDRESS_TEXT_MAX);
+  const address = parseAddress(addressText);
+  const email = pick(['contact_email', 'email', 'contactEmail']).toLowerCase();
+  const websiteDomain = normDomain(pick(['company_url', 'companyUrl', 'companyWebsite', 'website']));
+  const posting = {
+    source,
+    source_posting_id: id || url,
+    source_url: url,
+    fetched_at: cleanText(ctx && ctx.fetched_at),
+    provider_run_id: cleanText(ctx && ctx.provider_run_id),
+    language,
+    title: title.slice(0, 250),
+    company_name: company.slice(0, 200),
+    company_key: companyKey(company),
+    legal_form: legalForm(company),
+    location_city: pick(['city', 'location', 'locality']),
+    postal_code: postalCode,
+    address_text: addressText,
+    address_street: address.postal_code && address.postal_code === postalCode ? address.street : '',
+    company_address_text: pick(['company_address', 'companyAddress']).slice(0, ADDRESS_TEXT_MAX),
+    published_at: toIsoDate(pick(['published_at', 'postedAt', 'posted_at', 'datePosted', 'date'])),
+    contact_name: pick(['contact_name', 'contactName']),
+    contact_role: pick(['contact_role', 'contactPosition', 'contact_position']),
+    contact_phone: dialablePhone(pick(['contact_phone', 'phone', 'contactPhone'])),
+    contact_email: email,
+    company_website_domain: websiteDomain,
+    // Origin of the website domain: 'website' (from the ad or the job board) or 'theirstack'
+    // (provider database, ADR-0030). Both are company match keys; the origin is kept for audits.
+    company_website_domain_source: websiteDomain ? (pick(['company_url_source']) === 'theirstack' ? 'theirstack' : 'website') : '',
+    company_email_domain: emailDomain(email),
+    posting_text: cleanMultiline(o.description != null ? o.description : (o.descriptionText != null ? o.descriptionText : o.text)).slice(0, POSTING_TEXT_MAX),
+    company_size_hint: pick(['company_size', 'companySize', 'employees']),
+  };
+  if (!posting.fetched_at) errors.push('fetched_at_missing');
+  if (!posting.provider_run_id) errors.push('provider_run_id_missing');
+  if (language !== 'de') errors.push('language_not_de');
+  return { posting, errors };
+}
+
+// Company-level dedupe (ARCHITECTURE §4). Match order: domain → name key + postal code → phone.
+// Same name key with different/unknown postal code is NOT auto-merged: the new company is
+// flagged needs_review and linked to the candidate.
+function groupCompanies(postings, existing) {
+  const companies = [];
+  const byDomain = Object.create(null);
+  const byKeyPlz = Object.create(null);
+  const byPhone = Object.create(null);
+  const byKey = Object.create(null);
+  const index = (c) => {
+    if (c.website_domain && c.website_domain_source !== 'email') byDomain[c.website_domain] = c;
+    if (c.company_key && c.postal_code) byKeyPlz[c.company_key + '|' + c.postal_code] = c;
+    for (const p of c.phones) byPhone[p] = c;
+    if (c.company_key) (byKey[c.company_key] = byKey[c.company_key] || []).push(c);
+  };
+  for (const e of existing || []) {
+    const c = { id: e.id || '', existing: true, company_key: e.company_key || companyKey(e.name), name: e.name || '', postal_code: normPostalCode(e.postal_code), website_domain: normDomain(e.website_domain), phones: (e.phones || []).map(normPhone).filter(Boolean), postings: [], sources: [], match: '', needs_review_with: '' };
+    c.website_domain_source = c.website_domain ? (['email', 'theirstack'].includes(e.website_domain_source) ? e.website_domain_source : 'website') : '';
+    c.street = cleanText(e.street);
+    c.company_address_text = cleanText(e.company_address_text);
+    index(c);
+  }
+  for (const p of postings || []) {
+    const phone = p.contact_phone || '';
+    const hit = (p.company_website_domain && byDomain[p.company_website_domain])
+      || (p.company_key && p.postal_code && byKeyPlz[p.company_key + '|' + p.postal_code])
+      || (phone && byPhone[phone]);
+    const via = hit ? ((p.company_website_domain && byDomain[p.company_website_domain] === hit) ? 'domain' : (p.company_key && p.postal_code && byKeyPlz[p.company_key + '|' + p.postal_code] === hit) ? 'name_plz' : 'phone') : '';
+    let c = hit;
+    let viaNoPlz = '';
+    if (!c && p.company_key && !p.postal_code) {
+      // Same name and neither side has a postal code: no evidence they differ -> same company.
+      // (A differing postal code still goes to needs_review below.)
+      const same = (byKey[p.company_key] || []).filter((x) => !x.postal_code);
+      if (same.length === 1) {
+        c = same[0];
+        viaNoPlz = 'name_no_plz';
+        if (!c.match) { c.match = viaNoPlz; companies.push(c); }
+      }
+    }
+    if (!c) {
+      const candidates = (p.company_key && byKey[p.company_key]) || [];
+      c = { id: '', existing: false, company_key: p.company_key, name: p.company_name, postal_code: p.postal_code, website_domain: p.company_website_domain, website_domain_source: p.company_website_domain ? (p.company_website_domain_source || 'website') : '', street: '', company_address_text: '', phones: [], postings: [], sources: [], match: 'new', needs_review_with: candidates.length ? (candidates[0].id || candidates[0].name) : '' };
+      companies.push(c);
+    } else if (!c.match) {
+      c.match = via;
+      companies.push(c);
+    }
+    if (!c.postal_code && p.postal_code) c.postal_code = p.postal_code;
+    // A real website replaces an e-mail-derived domain; the e-mail domain only fills an empty field.
+    if (p.company_website_domain && (!c.website_domain || c.website_domain_source === 'email')) { c.website_domain = p.company_website_domain; c.website_domain_source = p.company_website_domain_source || 'website'; }
+    else if (!c.website_domain && p.company_email_domain) { c.website_domain = p.company_email_domain; c.website_domain_source = 'email'; }
+    // Street only together with the postal code it was printed with.
+    if (!c.street && p.address_street && c.postal_code && c.postal_code === p.postal_code) c.street = p.address_street;
+    if (!c.company_address_text && p.company_address_text) c.company_address_text = p.company_address_text;
+    if (phone && !c.phones.includes(phone)) c.phones.push(phone);
+    const pkey = p.source + ':' + p.source_posting_id;
+    if (!c.postings.includes(pkey)) c.postings.push(pkey);
+    if (!c.sources.includes(p.source)) c.sources.push(p.source);
+    index(c);
+  }
+  return companies.map((c) => ({
+    id: c.id, existing: c.existing, match: c.match, company_key: c.company_key, name: c.name,
+    postal_code: c.postal_code, website_domain: c.website_domain, website_domain_source: c.website_domain_source || '',
+    street: c.street || '', company_address_text: c.company_address_text || '', phones: c.phones,
+    postings: c.postings, sources: c.sources,
+    status: c.needs_review_with ? 'needs_review' : 'ok', needs_review_with: c.needs_review_with,
+  }));
+}
+
+// ---- T7: recruitment signals and score (contract §3, §5; owner D4 = proposed values) ----
+
+const SIGNAL_RULES_VERSION = '2026-12-11.1';
+const SIGNAL_DAYS = { active: 14, longRunning: 30, recurringGap: 30 };
+const SCORE_WEIGHTS = { active_recruiting: 30, multiple_openings: 15, multi_platform: 15, long_running: 15, shortage_occupation: 15, contact_name: 10 };
+
+function daysBetween(a, b) {
+  const da = Date.parse(a);
+  const db = Date.parse(b);
+  if (Number.isNaN(da) || Number.isNaN(db)) return null;
+  return Math.floor((db - da) / 86400000);
+}
+
+function titleKey(title) {
+  return foldUmlauts(cleanText(title)).replace(/\\((?:m|w|d|x|f|gn|all)(?:\\s*\\/\\s*(?:m|w|d|x|f))*\\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function matchesShortage(title, terms) {
+  const t = ' ' + titleKey(title) + ' ';
+  return (terms || []).some((term) => { const k = titleKey(term); return k && t.includes(k); });
+}
+
+// postings: [{source, title, published_at, first_seen_at, last_seen_at, online, source_url, fetched_at, contact_name}]
+// opts: { now: ISO string (required), shortageTerms: [], activeDays: number (optional) }
+// activeDays (#215): how many days after it was last seen a posting still counts as live. Comes from the
+// Lead-Regel ("Anrufbar Tage nach Abruf"); missing or invalid = SIGNAL_DAYS.active.
+// Returns [{id, kind: 'fact'|'inference', evidence: [{source_url, fetched_at}]}] – never invents data.
+function extractSignals(postings, opts) {
+  const now = opts && opts.now;
+  if (!now) throw new Error('extractSignals: now fehlt');
+  const ps = (postings || []).filter((p) => p && p.source_url);
+  const ev = (list) => list.map((p) => ({ source_url: p.source_url, fetched_at: p.fetched_at || '' }));
+  const seenAt = (p) => p.last_seen_at || p.fetched_at || '';
+  const startAt = (p) => p.published_at || p.first_seen_at || '';
+  const activeDays = opts && typeof opts.activeDays === 'number' && Number.isFinite(opts.activeDays) && opts.activeDays > 0 ? opts.activeDays : SIGNAL_DAYS.active;
+  const live = ps.filter((p) => p.online !== false && daysBetween(seenAt(p), now) !== null && daysBetween(seenAt(p), now) <= activeDays);
+  const out = [];
+  const add = (id, kind, list) => { if (list.length) out.push({ id, kind, evidence: ev(list) }); };
+
+  add('active_recruiting', 'fact', live);
+  const byTitle = Object.create(null);
+  for (const p of live) { const k = titleKey(p.title); if (k) (byTitle[k] = byTitle[k] || []).push(p); }
+  if (Object.keys(byTitle).length >= 2) add('multiple_openings', 'fact', Object.values(byTitle).map((l) => l[0]));
+  const bySource = Object.create(null);
+  for (const p of ps) (bySource[p.source] = bySource[p.source] || []).push(p);
+  if (Object.keys(bySource).length >= 2) add('multi_platform', 'fact', Object.values(bySource).map((l) => l[0]));
+
+  const allByTitle = Object.create(null);
+  for (const p of ps) { const k = titleKey(p.title); if (k) (allByTitle[k] = allByTitle[k] || []).push(p); }
+  const recurring = [];
+  for (const list of Object.values(allByTitle)) {
+    const starts = list.map(startAt).filter(Boolean).sort();
+    for (let i = 1; i < starts.length; i += 1) {
+      const gap = daysBetween(starts[i - 1], starts[i]);
+      if (gap !== null && gap >= SIGNAL_DAYS.recurringGap) { recurring.push(...list); break; }
+    }
+  }
+  add('recurring', 'fact', recurring);
+
+  const longRunning = live.filter((p) => { const d = daysBetween(startAt(p), now); return d !== null && d >= SIGNAL_DAYS.longRunning; });
+  add('long_running', 'fact', longRunning);
+  add('shortage_occupation', 'fact', ps.filter((p) => matchesShortage(p.title, opts.shortageTerms)));
+  add('regional_board', 'fact', ps.filter((p) => p.source === 'meinestadt'));
+  add('career_page_direct', 'fact', ps.filter((p) => p.source === 'careerpage'));
+  // Inference only: phrase as a question in calls, never as a claim (SALES_STRATEGY_DESIGN §4).
+  if (longRunning.length && Object.keys(bySource).length === 1) add('possible_reach_gap', 'inference', longRunning);
+  return out;
+}
+
+// Score is prioritization only and never overrides eligibility (contract §4/§5).
+function scoreLead(signals, postings) {
+  const ids = new Set((signals || []).map((s) => s.id));
+  let score = 0;
+  const parts = [];
+  for (const [id, w] of Object.entries(SCORE_WEIGHTS)) {
+    const hit = id === 'contact_name' ? (postings || []).some((p) => cleanText(p.contact_name)) : ids.has(id);
+    if (hit) { score += w; parts.push(id); }
+  }
+  return { score: Math.min(score, 100), parts, version: SIGNAL_RULES_VERSION };
+}
+
+// ---- T8: exclusions and eligibility gate (contract §4, ADR-0014) ----
+
+const ELIGIBILITY_RULES_VERSION = '2026-12-18.2';
+const LEGAL_BASIS = 'uwg7_b2b_presumed_consent_job_ad';
+const MAX_DATA_AGE_DAYS = 30;
+const MAX_POSTINGS_PER_COMPANY = 9;
+const SIZE_MIN = 10;
+const SIZE_MAX = 249;
+// #215: upper bound for "Anrufbar Tage nach Abruf" of a Lead-Regel. A larger or invalid value is ignored
+// (the rule then behaves as if the field were empty), so a typo cannot keep leads callable for years.
+const MAX_CALLABLE_DAYS = 90;
+
+// #216: per-campaign parameters from a Lead-Regel. Missing values = today's defaults above.
+// Not adjustable per campaign (global, legal or owner rules): DNC, objections, EXCLUSION_PATTERNS
+// (rechtsnah, öffentlich, …), the blocklist, permitted SOURCES, German language.
+// A rule can only ADD exclusions ("Zusätzliche Ausschlüsse", one term per line, matched like the blocklist).
+// #215 (owner decision 2026-12-11): "Anrufbar Tage nach Abruf" separates two questions that the age field
+// answered together. With the field set (whole number 1..MAX_CALLABLE_DAYS):
+//   - "Anzeige Alter von/bis Tage" is the age of the ad on the day it was last seen (not on the day of
+//     the evaluation), so a lead does not drop out of its campaign just because time passes;
+//   - the lead stays callable for that many days after the ad was last seen (data_too_old and the
+//     "active recruiting" window use this value instead of "Anzeige Alter bis Tage" and 14 days).
+// Without the field everything is as before.
+function ruleParams(rule) {
+  const r = rule || {};
+  const num = (k, d) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && r[k] >= 0 ? r[k] : d);
+  const cd = r['Anrufbar Tage nach Abruf'];
+  return {
+    callableDays: typeof cd === 'number' && Number.isInteger(cd) && cd >= 1 && cd <= MAX_CALLABLE_DAYS ? cd : null,
+    maxAgeDays: num('Anzeige Alter bis Tage', MAX_DATA_AGE_DAYS),
+    minAgeDays: num('Anzeige Alter von Tage', null),
+    sizeMin: num('Firmengröße von', SIZE_MIN),
+    sizeMax: num('Firmengröße bis', SIZE_MAX),
+    maxPostings: num('Max Anzeigen je Firma', MAX_POSTINGS_PER_COMPANY),
+    extraExclusions: String(r['Zusätzliche Ausschlüsse'] || '').split('\\n').map(cleanText).filter(Boolean),
+  };
+}
+// Text signals on the company name (ADR-0014 employer filter). Conservative on purpose:
+// a match blocks; no match does not prove the company is fine.
+const EXCLUSION_PATTERNS = [
+  ['rechtsnah', /(rechtsanw|anwaltskanzlei|\\bkanzlei\\b|notar|steuerberat|wirtschaftspr(?:ue|ü)f|\\bpartg(?:mbb)?\\b|\\bpartnerschaftsgesellschaft\\b)/i],
+  ['konzern_verbund', /(sparkasse|volksbank|raiffeisen|\\bbank\\b|\\bbank ag\\b|versicherungs?(?:gesellschaft|ag\\b)|\\bversicherung ag\\b|\\bkgaa\\b)/i],
+  ['oeffentlich', /(^|\\s)(stadt|landkreis|kreis|gemeinde|bezirksamt|landesamt|bundesamt|ministerium|universit(?:ae|ä)t|uniklinik|k(?:oe|ö)rperschaft|anstalt des (?:oe|ö)ffentlichen)|(^|[\\s-])(samtgemeinde|zweckverband)/i],
+  ['personaldienstleister', /(personaldienst|personalvermittlung|personalservice|zeitarbeit|arbeitnehmer(?:ue|ü)berlassung|personal ?leasing|\\bstaffing\\b|recruiting gmbh)/i],
+];
+
+// Job titles that only legal/tax-advisory employers post (OPEN_ITEMS F1).
+const LEGAL_TITLE_HINT = /(steuerfachangestellte|steuerfachwirt|steuerberater|rechtsanwaltsfachangestellte|notarfachangestellte|wirtschaftsprüfungsassistent)/i;
+
+function blocklistHit(name, list) {
+  const n = ' ' + foldUmlauts(cleanText(name)).replace(/[^a-z0-9]+/g, ' ') + ' ';
+  return (list || []).some((term) => {
+    const t = foldUmlauts(cleanText(term)).replace(/[^a-z0-9]+/g, ' ').trim();
+    return t.length >= 3 && n.includes(' ' + t + ' ');
+  });
+}
+
+// ---- #320: ads for trainees of any kind do not lead to a lead (owner decisions 2026-12-10) ----
+// Groups: Ausbildung, Praktikum (20:17), Duales Studium, Werkstudent, Trainee, Abschlussarbeit (20:46).
+// Not covered by decision: Lehrstelle, Lehrling, Umschulung, FSJ, BFD, Volontariat.
+// Recognised by the job title only: the one field every source delivers and Airtable stores
+// (Stellenanzeigen.Titel). The rule: the word must carry the title. The title is cut into parts at
+// ":", "/", "|", ",", ";" and at a dash with spaces; a part counts when it STARTS with one of the
+// words below (after "Duale", "Freie", a year) and does not read as a requirement ("erwünscht",
+// "von Vorteil", "abgeschlossen", …). "mit Praktikum", "eine Ausbildung zum …" do not start with the
+// word, so they do not count. Conservative on purpose: in doubt the ad stays a regular job.
+const TRAINING_AD_LEAD_IN = '(?:(?:duale|betriebliche|freie[rn]?|20\\\\d\\\\d)\\\\s+)*';
+// Any adjectives ("Praxisintegrierte vergütete …") may stand before "Ausbildung zum/zur/als". Words that
+// end like an adjective but turn the part into a requirement or a staff title are left out.
+const TRAINING_AD_ADJECTIVES = '(?:(?!(?:k?eine[rnms]?|ohne|oder|gerne|idealerweise|(?:leiter|ausbilder|trainer|betreuer|manager)(?:in)?)\\\\s)[a-z]+(?:e|er|es|en)\\\\s+)*';
+const TRAINING_AD_TO = '(?:berufs)?ausbildung\\\\s+(?:zum|zur|als)(?![a-z])';
+// A role that looks after trainees ("Azubi-Betreuer", "Trainee Manager"): only checked right after a
+// word for a person. A field of work ("Werkstudent Recruiting", "Trainee Management") is not a role.
+// An offer like "Ausbildung zum …" is never undone by words later in the title.
+const TRAINING_STAFF_AFTER = '(?![-\\\\s]*(?:betreuer|coach|recruiter|koordinator|mentor|beauftragte|verantwortliche|ausbilder|leiter|manager)(?:[rn]|in|innen|en)?(?![a-z]))';
+const TRAINING_AD_HEADS = [
+  // "IHK-Berufsausbildung": a prefix with a hyphen belongs to the word
+  ['ausbildung', TRAINING_AD_LEAD_IN + '(?:[a-z0-9]+-)?(?:berufs)?ausbildung(?![a-z])' + TRAINING_STAFF_AFTER],
+  ['ausbildung', TRAINING_AD_ADJECTIVES + TRAINING_AD_TO],
+  ['ausbildung', TRAINING_AD_LEAD_IN + 'ausbildungs(?:platz|plaetze|stellen?)(?![a-z])'],
+  ['ausbildung', TRAINING_AD_LEAD_IN + '(?:azubis?|auszubildende[rn]?)(?![a-z])' + TRAINING_STAFF_AFTER],
+  // also as the end of a compound: Pflichtpraktikum, Schülerpraktikum; not Praktikumsbetreuer, not "Praktikum Betreuer"
+  ['praktikum', TRAINING_AD_LEAD_IN + '[a-z]*praktik(?:um|a)(?![a-z])' + TRAINING_STAFF_AFTER],
+  ['praktikum', TRAINING_AD_LEAD_IN + '(?:praktikums(?:platz|plaetze|stellen?)|praktikanten(?:stellen?|job|platz))(?![a-z])' + TRAINING_STAFF_AFTER],
+  ['praktikum', TRAINING_AD_LEAD_IN + '[a-z]*praktikant(?:en|in|innen)?(?![a-z])' + TRAINING_STAFF_AFTER],
+  // "Duales Studium", "Duales Bachelorstudium", "Dualstudium", "Dualer Student", "Dual Studierende"
+  ['duales_studium', TRAINING_AD_LEAD_IN + '(?:duales\\\\s+[a-z]*studium|dualstudium)(?![a-z])'],
+  ['duales_studium', TRAINING_AD_LEAD_IN + 'duale?[rn]?\\\\s+(?:student(?:en|in|innen)?|studierende[rn]?)(?![a-z])' + TRAINING_STAFF_AFTER],
+  ['werkstudent', TRAINING_AD_LEAD_IN + 'werkstudenten(?:stellen?|job|taetigkeit)(?![a-z])'],
+  ['werkstudent', TRAINING_AD_LEAD_IN + '(?:werkstudent(?:en|in|innen)?|werkstudierende[rn]?|working\\\\s+students?)(?![a-z])' + TRAINING_STAFF_AFTER],
+  // "Trainee", "Traineeprogramm", "Trainee-Programm", "Traineeship"; not "Trainer"
+  ['trainee', TRAINING_AD_LEAD_IN + 'trainee(?:-?programm|stelle|ship)?(?![a-z])' + TRAINING_STAFF_AFTER],
+  ['abschlussarbeit', TRAINING_AD_LEAD_IN + '(?:abschluss|diplom)arbeit(?:en)?(?![a-z])'],
+  ['abschlussarbeit', TRAINING_AD_LEAD_IN + '(?:bachelor|master)(?:arbeit(?:en)?|and(?:en|in|innen)?|[-\\\\s]?thesis)(?![a-z])'],
+  ['abschlussarbeit', TRAINING_AD_LEAD_IN + 'thesis(?![a-z])'],
+  // "Student zur Erstellung einer Abschlussarbeit"
+  ['abschlussarbeit', 'student(?:en|in|innen)?\\\\s+(?:zur|fuer\\\\s+die)\\\\s+(?:erstellung|anfertigung)\\\\s+(?:einer|ihrer|seiner|der)\\\\s+(?:(?:abschluss|diplom|bachelor|master)arbeit|thesis)(?![a-z])'],
+  // advertising lead-in: "Starte deine Ausbildung als …", "Jumpstart in Deine Ausbildung zum …"
+  ['ausbildung', '.*(?<![a-z])(?:deine|ihre|eure|unsere)\\\\s+' + TRAINING_AD_ADJECTIVES + TRAINING_AD_TO],
+  // "Teilnehmer für berufsbegleitende Ausbildung zum …": needs an adjective and no teaching staff before "für"
+  ['ausbildung', '(?!.*(?:ausbild|lehr|dozent|praxisanleit|trainer|referent|leit|koordinat|betreu|paedagog|coach|mentor)[a-z]*\\\\s.*fuer\\\\s).*(?<![a-z])fuer\\\\s+(?!(?:k?eine[rnms]?|die|den|der)\\\\s)[a-z]+(?:e|er|es|en)\\\\s+' + TRAINING_AD_ADJECTIVES + TRAINING_AD_TO],
+].map(([kind, head]) => [kind, new RegExp('^' + head)]);
+// The title part names the word as a requirement or an extra, not as the offer.
+const TRAINING_AD_REQUIREMENT = /erwuenscht|wuenschenswert|von vorteil|vorteilhaft|vorausgesetzt|voraussetzung|erforderlich|notwendig|bevorzugt|abgeschlossen/;
+// "Werkstudent möglich", "Praktikum auch möglich": right after the word it is an extra to a regular job
+// (owner decision 2026-12-10, 20:56). Later in the part ("Praktikum im Marketing mit Übernahme
+// möglich") it describes the offer and changes nothing.
+const TRAINING_AD_OPTIONAL = /^\\s*(?:(?:ist|sind|auch|ebenfalls|gerne)\\s+)*moeglich(?![a-z])/;
+// Gender endings ("Werkstudent/in", "Auszubildende/r", "Praktikant*in") are cut before the title is split at "/".
+const GENDER_ENDING = /[\\/*:_](?:innen|in|r|n|e)(?![a-z])/g;
+const TRAINING_AD_SPLIT = new RegExp('[:/|,;' + String.fromCharCode(8211) + String.fromCharCode(8212) + ']|\\\\s-\\\\s');
+
+// 'ausbildung', 'praktikum', 'duales_studium', 'werkstudent', 'trainee' or 'abschlussarbeit' when the
+// job title offers such a position, else ''. The first title part that counts decides.
+function trainingAdKind(title) {
+  const t = foldUmlauts(cleanText(title)).replace(/\\([^)]*\\)/g, ' ').replace(GENDER_ENDING, '');
+  for (const raw of t.split(TRAINING_AD_SPLIT)) {
+    const part = raw.replace(/\\s+/g, ' ').trim();
+    if (!part || TRAINING_AD_REQUIREMENT.test(part)) continue;
+    for (const [kind, re] of TRAINING_AD_HEADS) {
+      const m = re.exec(part);
+      if (m && !TRAINING_AD_OPTIONAL.test(part.slice(m[0].length))) return kind;
+    }
+  }
+  return '';
+}
+
+// Newest posting by publication date (else the day it was last seen): { d, seen, dated }.
+// dated = false: that posting has no publication date. null = no date at all.
+function adAgeTop(postings) {
+  const seenOf = (p) => p.last_seen_at || p.fetched_at || '';
+  const rows = (postings || []).map((p) => ({ d: toIsoDate(p.published_at) || toIsoDate(seenOf(p)), seen: seenOf(p), dated: !!toIsoDate(p.published_at) }))
+    .filter((x) => x.d).sort((a, b) => a.d.localeCompare(b.d) || String(a.seen).localeCompare(String(b.seen)));
+  return rows.pop() || null;
+}
+
+// Age in days of the newest posting (publication date, else the day it was last seen). atSeen = true
+// measures on the day that posting was last seen (#215), false on the day of \`now\`. null = no date.
+// With atSeen: a posting without its own last-seen date uses the newest sighting of all postings, never
+// \`now\` (its age must not grow with the calendar), and null when nothing was ever seen. An ad without a
+// publication date counts as 0 days old on the day it was seen. Never negative: a publication date
+// later than the sighting (time zones, date-only values) counts as 0.
+function adAge(postings, now, atSeen) {
+  const top = adAgeTop(postings);
+  if (!top) return null;
+  let ref = now;
+  if (atSeen) {
+    ref = top.seen || (postings || []).map((p) => p.last_seen_at || p.fetched_at || '').filter(Boolean).sort().pop() || '';
+    if (!ref) return null;
+  }
+  // calendar days: both sides as dates, so a time zone offset in the timestamp cannot cost a day (Graphify, PR #356)
+  const age = daysBetween(top.d, toIsoDate(ref) || ref);
+  return age === null ? null : Math.max(0, age);
+}
+
+// #215 (owner decision 2026-12-11): a rule that counts the age at the sighting and asks for a minimum
+// age cannot judge an ad without a publication date. Such a lead is not dropped: it gets the campaign
+// and goes to a human (needs_review, reason ad_age_unknown), who looks up how old the ad is.
+function adAgeNeedsHuman(rp, postings) {
+  if (rp.callableDays === null || rp.minAgeDays === null || rp.minAgeDays <= 0) return false;
+  const top = adAgeTop(postings);
+  return !!top && !top.dated;
+}
+
+// companyName: as printed; titles: job titles of the company's postings (optional);
+// blocklist: { personaldienstleister: [], konzern_verbund: [] } from config/sperrliste.json (optional, F3).
+function detectExclusions(companyName, titles, blocklist) {
+  const n = cleanText(companyName);
+  const out = EXCLUSION_PATTERNS.filter(([, re]) => re.test(n)).map(([id]) => id);
+  if ((titles || []).some((t) => LEGAL_TITLE_HINT.test(cleanText(t)))) out.push('rechtsnah');
+  const bl = blocklist || {};
+  for (const id of ['personaldienstleister', 'konzern_verbund']) if (blocklistHit(n, bl[id])) out.push(id);
+  return [...new Set(out)];
+}
+
+// Parses size hints like "50-249 Mitarbeiter", "10 bis 49", "über 1.000", "250+" → {min, max} or null.
+function parseSize(hint) {
+  const t = cleanText(hint).toLowerCase().replace(/\\./g, '');
+  if (!t) return null;
+  const nums = (t.match(/\\d+/g) || []).map(Number);
+  if (!nums.length) return null;
+  if (/(über|ueber|mehr als|>|\\+)/.test(t) && nums.length === 1) return { min: nums[0], max: Infinity };
+  if (/(unter|weniger als|<)/.test(t) && nums.length === 1) return { min: 0, max: nums[0] };
+  return { min: Math.min(...nums), max: Math.max(...nums) };
+}
+
+// Mandatory gate, independent of score. Every failed rule is listed; any error → blocked (fail-closed).
+// lead:    { phone_from_ad, status, next_step, dnc }
+// company: { name, size_hint, size_in_text, exclusions[], match_status ('ok'|'needs_review'), dnc, posting_count }
+// postings: RawPostings of this company; signals: from extractSignals; opts: { now, rule } (rule: Lead-Regel, #216)
+// #320: ads for trainees (trainingAdKind: Ausbildung, Praktikum, Duales Studium, Werkstudent, Trainee,
+// Abschlussarbeit) do not count. A company with only such ads is blocked with 'only_training_ads' plus
+// one 'training_ad_<kind>' per group found. opts.keepTrainingAds = true judges as before #320 (used
+// for leads that already exist: nothing is changed in retrospect).
+function evaluateEligibility(lead, company, postings, signals, opts) {
+  const reasons = [];
+  const reviewReasons = [];
+  let review = false;
+  try {
+    const now = opts && opts.now;
+    if (!now) throw new Error('now_missing');
+    const l = lead || {};
+    const c = company || {};
+    const all = postings || [];
+    const ps = opts.keepTrainingAds === true ? all : all.filter((p) => !trainingAdKind(p && p.title));
+    const rp = ruleParams(opts.rule);
+    if (!dialablePhone(l.phone_from_ad)) reasons.push('no_phone_from_ad');
+    if (l.dnc || c.dnc) reasons.push('dnc');
+    if (['dnc', 'no_fit', 'closed_lost'].includes(l.status) || l.next_step === 'no_interest') reasons.push('previously_objected');
+    // The saved TheirStack flag 'zu_viele_anzeigen' (30-day count > 9) stays even for a wider rule:
+    // the 30-day count itself is not stored, so it cannot be compared with the rule (fail-closed, Graphify #275).
+    const excl = [...new Set([...(c.exclusions || []), ...detectExclusions(c.name)])];
+    for (const e of excl) reasons.push('excluded_' + e);
+    if (blocklistHit(c.name, rp.extraExclusions)) reasons.push('excluded_kampagne');
+    // all ads count here, also the training ads: the number describes the company
+    const count = c.posting_count != null ? c.posting_count : all.length;
+    if (count > rp.maxPostings) reasons.push('excluded_zu_viele_anzeigen');
+    const size = parseSize(c.size_hint);
+    if (size && (size.max < rp.sizeMin || size.min > rp.sizeMax)) reasons.push('size_out_of_range');
+    // ADR-0014: AG/SE/KGaA is a warning signal for large groups; without size a human decides (F2).
+    if (!size && /^(AG|SE|KGaA)$/.test(cleanText(c.legal_form || legalForm(c.name)))) { review = true; reviewReasons.push('large_legal_form_unknown_size'); }
+    // #279: the ad text itself states more employees than allowed. The number comes from a text pattern
+    // and may describe the group, so a human decides (never a block). Skipped when the size already blocks.
+    if (typeof c.size_in_text === 'number' && c.size_in_text > rp.sizeMax && !reasons.includes('size_out_of_range')) { review = true; reviewReasons.push('size_in_ad_text_above_max'); }
+    if (!ps.length && all.length) {
+      reasons.push('only_training_ads');
+      for (const k of [...new Set(all.map((p) => trainingAdKind(p && p.title)))].sort()) reasons.push('training_ad_' + k);
+    } else if (!ps.length) reasons.push('no_posting');
+    if (ps.some((p) => !SOURCES.includes(p.source))) reasons.push('source_not_permitted');
+    if (ps.some((p) => p.language !== 'de')) reasons.push('language_not_de');
+    const newest = ps.map((p) => p.last_seen_at || p.fetched_at || '').filter(Boolean).sort().pop();
+    const age = newest ? daysBetween(newest, now) : null;
+    // #215: with "Anrufbar Tage nach Abruf" the rule's own value decides how long the data counts
+    if (age === null || age > (rp.callableDays !== null ? rp.callableDays : rp.maxAgeDays)) reasons.push('data_too_old');
+    // #216: minimum ad age of the rule (same measure as ruleFits: newest publication date, else last seen)
+    if (adAgeNeedsHuman(rp, ps)) {
+      review = true; reviewReasons.push('ad_age_unknown');
+    } else if (rp.minAgeDays !== null) {
+      const pubAge = adAge(ps, now, rp.callableDays !== null);
+      // no date at all is already data_too_old; do not call it "too new" (Graphify #275)
+      if (pubAge !== null && pubAge < rp.minAgeDays) reasons.push('anzeige_zu_neu');
+    }
+    // #215 (Graphify, PR #356): a rule that counts at the sighting also holds its upper age for a lead
+    // that keeps its campaign. Without this an ad seen again at 40 days stays callable in a "fresh ads" campaign.
+    if (rp.callableDays !== null && !adAgeNeedsHuman(rp, ps)) {
+      const seenAge = adAge(ps, now, true);
+      if (seenAge !== null && seenAge > rp.maxAgeDays) reasons.push('anzeige_zu_alt');
+    }
+    if (!(signals || []).some((s) => s.id === 'active_recruiting')) reasons.push('not_active_recruiting');
+    if (c.match_status === 'needs_review') { review = true; reviewReasons.push('company_match_needs_review'); }
+  } catch (e) {
+    reasons.push('error_' + String(e && e.message ? e.message : e).replace(/[^a-z0-9_]+/gi, '_').slice(0, 40));
+  }
+  const status = reasons.length ? 'blocked' : (review ? 'needs_review' : 'eligible');
+  return {
+    status,
+    reasons: status === 'needs_review' ? reviewReasons : reasons,
+    legal_basis: status === 'eligible' ? LEGAL_BASIS : '',
+    version: ELIGIBILITY_RULES_VERSION,
+  };
+}
+
+// ---- #288: a human's decision on a lead in review (ADR-0029, points 4 to 7) ----
+// existing: the Leads row with 'Prüfung Entscheidung' (freigegeben | abgelehnt), 'Prüfung am' (set by
+// Airtable when the decision changes), 'Prüfung Gründe' (written here), 'Eligibility Gründe', 'Geprüft am'.
+// Returns { status, reasons, legal_basis, fields }; fields are extra columns for the update.
+// - abgelehnt: blocked for as long as the decision stands.
+// - freigegeben: lifts needs_review for the reasons the human saw, never a block. A decision made after
+//   the last run covers the reasons shown then ('Eligibility Gründe'); they are recorded in 'Prüfung Gründe'
+//   and shrink to what still applies. A reason that is not covered sends the lead back to review and
+//   clears the decision, so the next click counts as a new one.
+//   Known limit: a click made while a run is in flight can be overwritten by that run's update.
+// Wählbar is never touched here.
+function applyReviewDecision(elig, existing) {
+  const ex = existing || {};
+  const out = { status: elig.status, reasons: elig.reasons, legal_basis: elig.legal_basis, fields: {} };
+  const decision = cleanText(ex['Prüfung Entscheidung']);
+  if (decision === 'abgelehnt') {
+    out.status = 'blocked';
+    // The review reasons stay listed: a later approval covers what is shown at the click (Graphify, PR #293).
+    // The marker stands only when the rejection alone blocks; the Airtable automation
+    // "Prüfung: Freigabe nach Ablehnung" relies on that and must never lift a hard block.
+    if (elig.status === 'needs_review') out.reasons = ['review_rejected'].concat(elig.reasons);
+    else if (elig.status === 'eligible') out.reasons = ['review_rejected'];
+    out.legal_basis = '';
+    return out;
+  }
+  if (decision !== 'freigegeben') return out;
+  const lines = (v) => String(v == null ? '' : v).split('\\n').map(cleanText).filter(Boolean);
+  const recorded = lines(ex['Prüfung Gründe']);
+  // Not in review now (no review reason left, or a hard block that hides them): the snapshot is
+  // dropped, so a reason that shows up later needs a new click (Graphify, PR #293). The decision
+  // itself stays as the record of who approved.
+  if (elig.status !== 'needs_review') {
+    if (recorded.length) out.fields['Prüfung Gründe'] = '';
+    return out;
+  }
+  // 'review_approved: a, b' (written below) lists the reasons of an earlier approval; other review_ lines are markers.
+  const shown = [];
+  for (const line of lines(ex['Eligibility Gründe'])) {
+    if (line.startsWith('review_approved:')) shown.push(...line.slice('review_approved:'.length).split(',').map(cleanText).filter(Boolean));
+    else if (!line.startsWith('review_')) shown.push(line);
+  }
+  const decidedAt = Date.parse(ex['Prüfung am'] || '');
+  const checkedAt = Date.parse(ex['Geprüft am'] || '');
+  const fresh = Number.isFinite(decidedAt) && (!Number.isFinite(checkedAt) || decidedAt > checkedAt);
+  // A click since the last run covers what was shown then. An older click covers only what was recorded
+  // for it; with nothing recorded it covers nothing (fail-closed: the reasons shown now may be newer
+  // than the click, Graphify P1 on PR #293).
+  const covered = fresh ? shown : recorded;
+  if (!elig.reasons.every((r) => covered.includes(r))) {
+    out.fields['Prüfung Entscheidung'] = null;
+    return out;
+  }
+  out.status = 'eligible';
+  out.legal_basis = LEGAL_BASIS;
+  out.reasons = ['review_approved: ' + elig.reasons.join(', ')];
+  // keep only what still applies: a reason that went away is no longer covered when it returns
+  const kept = covered.filter((r) => elig.reasons.includes(r));
+  if (kept.join('\\n') !== recorded.join('\\n')) out.fields['Prüfung Gründe'] = kept.join('\\n');
+  return out;
+}
+
+// ---- T10: deterministic strategy routing (SALES_STRATEGY_DESIGN §2) ----
+// First match wins. Unknown/empty input → default_v1. IDs must match agent strategies.py.
+
+const STRATEGY_ROUTING_VERSION = '2026-11-30.1';
+const STRATEGY_IDS = ['default_v1', 'indeed_v1', 'stepstone_v1', 'jobboard_generic_v1', 'regional_v1', 'career_page_v1', 'multi_source_v1'];
+
+// sources: sources of the company's live postings; signals: [{id}] or ['id']
+function routeStrategy(sources, signals) {
+  const src = [...new Set((sources || []).map((s) => cleanText(s)).filter(Boolean))];
+  const sig = new Set((signals || []).map((s) => (typeof s === 'string' ? s : s && s.id)).filter(Boolean));
+  const boards = src.filter((s) => s !== 'careerpage');
+  let id = 'default_v1';
+  let rule = 'fallback';
+  if (sig.has('multi_platform') || boards.length >= 2) { id = 'multi_source_v1'; rule = 'multi_platform'; }
+  else if ((sig.has('career_page_direct') || src.includes('careerpage')) && !boards.length) { id = 'career_page_v1'; rule = 'career_page_only'; }
+  else if (src.includes('stepstone')) { id = 'stepstone_v1'; rule = 'source_stepstone'; }
+  else if (src.includes('indeed')) { id = 'indeed_v1'; rule = 'source_indeed'; }
+  else if (src.includes('meinestadt') || sig.has('regional_board')) { id = 'regional_v1'; rule = 'regional'; }
+  else if (src.includes('stellenanzeigen')) { id = 'jobboard_generic_v1'; rule = 'source_stellenanzeigen'; }
+  return { strategy_id: id, rule, version: STRATEGY_ROUTING_VERSION };
+}
+
+// ---- T5: Apify actor mapping per source (fields verified on Apify Store pages 2026-11-30) ----
+// stellenanzeigen: santamaria-automations/stellenanzeigen-de-scraper – contact_* fields exist.
+// stepstone: valig/stepstone-jobs-scraper – no contact fields; phone/name only from textSections.
+// indeed: misceres/indeed-scraper – DE support NOT confirmed; disabled in config/sources.json.
+
+// #515: a phone number in the ad text. Stays on one line (no line breaks inside), takes a country code
+// with an optional "(0)" or an area code in brackets, and stops at the first other bracket, so
+// "030 1234567 (8-16 Uhr)" ends before the opening hours and "+41 (0)44 …" keeps its country code.
+const PHONE_SEP = '[ \\\\t\\\\-\\\\/]*';
+const PHONE_IN_TEXT = new RegExp('(?:(?:\\\\+|\\\\b00)[1-9]\\\\d{0,2}' + PHONE_SEP + '(?:\\\\(0\\\\)' + PHONE_SEP + ')?|\\\\(?\\\\b0)\\\\(?[1-9](?:\\\\)?(?![ \\\\t]+[\\\\/-][ \\\\t]+(?:0|\\\\+))' + PHONE_SEP + '\\\\d){5,13}', 'g');
+// Words right before a number. A number after one of PHONE_LABEL_BAD is never a phone to call
+// (fax, tax and register numbers, bank data, reference and job ids); a number after one of
+// PHONE_LABEL_GOOD is preferred; WhatsApp/SMS numbers come last. The label nearest to the number wins.
+const PHONE_LABEL_WINDOW = 32;
+const PHONE_LABEL_BAD = /(?:\\btele?fax|\\bfax(?:nummer|nr\\.?|-?nr\\.?)?\\b|\\bsteuer[\\s-]?(?:nummer|nr\\.?\\B|nr\\b|id\\w*|identifikation\\w*)|\\bst\\.?-?nr\\b|\\bust\\.?-?(?:id|idnr|nr)\\b|\\bust\\b|\\bumsatzsteuer|\\bfinanzamt\\b|\\breferenz|\\bref\\.|\\bkennziffer\\b|\\bkennz\\.|\\biban\\b|\\bbic\\b|\\bkonto|\\bblz\\b|\\bbankleitzahl\\b|\\bhrb\\b|\\bhra\\b|\\bhandelsregister|\\bregisternummer\\b|\\bamtsgericht\\b|\\baktenzeichen\\b|\\bstellen-?id\\b|\\bjob-?id\\b|\\bstellennummer\\b|\\bpersonalnummer\\b|\\bkundennummer\\b|\\bprojektnummer\\b|\\bgehalt\\b|\\bbrutto\\b|€|\\beur\\b)/g;
+// "unter" alone is weak: it counts as a phone label only when no bad label stands before the number.
+const PHONE_LABEL_GOOD = /(?:\\btelefon|\\btel\\b|\\btel\\.|\\bfon\\b|\\bphone\\b|\\brufnummer\\b|\\bdurchwahl\\b|\\bmobil(?:e|nummer|nr\\.?|funk\\w*|telefon\\w*)?\\b|\\bhandy(?:nummer|nr\\.?)?\\b|\\banrufen\\b|\\banruf\\b|\\berreichen\\b|\\berreichbar\\b|\\bzentrale\\b)/g;
+const PHONE_LABEL_WEAK = /\\bunter\\b/g;
+const PHONE_LABEL_MESSAGE = /(?:\\bwhats\\s?app\\b|\\bsms\\b|\\bsignal\\b|\\btelegram\\b)/g;
+// ---- #279: contact person and stated company size from the ad text ----
+// Only what the ad itself prints (ADR-0014 F1). Patterns are built from strings so the parts stay
+// readable; measured on the 50 TheirStack ads of 2026-12-09: 0 names before, see PR for after.
+const PHONE_ONE = '(?:\\\\+49|0049|\\\\b0)[\\\\s\\\\-\\\\/()]*[1-9](?:[\\\\s\\\\-\\\\/()]*\\\\d){5,13}';
+const NAME_TOKEN = '[A-ZÄÖÜ][a-zäöüßéèáàóúíñç]+(?:-[A-ZÄÖÜ][a-zäöüßéèáàóúíñç]+)?';
+// "zu", "zur", "vom" are left out on purpose: "Herr Muster zur Verfügung" is not a name.
+const NAME_PARTICLE = '(?:von(?:\\\\s+de[rmn])?|van(?:\\\\s+de[rn])?|de|di|da)';
+const PARTICLE_WORD = /^(von|van|de|der|den|dem|di|da)$/;
+const PERSON_TITLE = '(?:PD|Prof\\\\.|Dr\\\\.|Dipl\\\\.-[A-Za-zÄÖÜäöü]+\\\\.?|med\\\\.|rer\\\\.|nat\\\\.|jur\\\\.|phil\\\\.|h\\\\.\\\\s?c\\\\.)';
+const NAME_REST = '(?:(?:' + NAME_TOKEN + '|[A-ZÄÖÜ]\\\\.)\\\\s+){0,2}(?:' + NAME_PARTICLE + '\\\\s+){0,2}' + NAME_TOKEN;
+// "Frau Anna Muster", "Herrn Dr. Max Muster", "Frau A. Muster"
+const SALUTED_NAME = '(?:Frau|Herrn?)\\\\s+(?:' + PERSON_TITLE + '\\\\s*)*' + NAME_REST;
+// "Dr. Max Muster": a title replaces the salutation
+const TITLED_NAME = '(?:' + PERSON_TITLE + '\\\\s*)+' + NAME_REST;
+// "Anna Muster", "Anna von Muster": first and last name without salutation
+const BARE_NAME = '(?:' + PERSON_TITLE + '\\\\s*)*' + NAME_TOKEN + '(?:\\\\s+(?:' + NAME_PARTICLE + '\\\\s+)?' + NAME_TOKEN + '){1,2}';
+// Strong labels name the contact person; the weak ones ("Kontakt", "Fragen", ...) also occur in running text.
+// Gendered and plural forms since #494: "Ansprechpartner/-in", "Ansprechpartner:innen", "Ansprechpartner(in)".
+// "Ansprechpartner*in" and "Ansprechpartner_in" need no form of their own: contactLines removes
+// "*" and "_" before any pattern runs, which leaves "Ansprechpartnerin" (Graphify, PR #497).
+const STRONG_LABEL = '(?:Ansprechpartner(?:innen|in|:innen|:in|\\\\/-?innen|\\\\/-?in|\\\\(in\\\\))?|Ansprechperson|Kontaktperson)';
+const STRONG_LABEL_ONLY = new RegExp('^' + STRONG_LABEL + '$');
+const CONTACT_LABEL = '(?:' + STRONG_LABEL + '|Kontakt)';
+const QUESTION_LABEL = '(?:' + CONTACT_LABEL + '|R(?:ü|ue)ckfragen|Fragen|Ausk(?:u|ü|ue)nfte?)';
+// 1) label, then a saluted or titled name on the same or one of the next two lines.
+//    Groups: label, text between, name. After a weak label the name counts only in the same
+//    sentence, under a "Kontakt" heading, or with a phone number or e-mail address nearby
+//    (Graphify, PR #280).
+const CONTACT_AFTER_LABEL = new RegExp('(?<![A-Za-zÄÖÜäöüß])(' + QUESTION_LABEL + ')([^\\\\n]{0,90}?(?:\\\\n[^\\\\n]{0,90}?){0,2}?)(' + SALUTED_NAME + '|' + TITLED_NAME + ')', 'g');
+// 2) saluted name, then a phone number on the same line
+const CONTACT_BEFORE_PHONE = new RegExp('(' + SALUTED_NAME + ')[^\\\\n]{0,140}?' + PHONE_ONE, 'g');
+// 3) "wenden Sie sich an Anna Muster unter 030 …", "bei Anna Muster anrufen: 030 …",
+//    "Ihrer Ansprechpartnerin, Anna Muster, unter 030 …"
+const CONTACT_TURN_TO = new RegExp('(?:[Ww]enden?|[Mm]elden?|[Rr]ichten?)\\\\s+(?:Sie\\\\s+sich|dich|euch|sich)\\\\s+(?:[a-zäöüß]+\\\\s+){0,3}(?:an|bei)\\\\s+(' + BARE_NAME + ')\\\\b[^\\\\n]{0,60}?' + PHONE_ONE);
+const CONTACT_CALL_AT = new RegExp('\\\\bbei\\\\s+(' + BARE_NAME + ')\\\\s+(?:direkt\\\\s+|gerne\\\\s+)?anrufen[^\\\\n]{0,20}?' + PHONE_ONE);
+const CONTACT_LABEL_THEN_PHONE = new RegExp(CONTACT_LABEL + '\\\\s*[,:]?\\\\s*(' + BARE_NAME + ')\\\\s*,?\\\\s*(?:telefonisch\\\\s+)?(?:unter|Tel\\\\.?|Telefon)[^\\\\n]{0,20}?' + PHONE_ONE);
+// 4) a line that is only a label ("Kontakt", "Dein Ansprechpartner:", "Dein Kontakt im Recruiting Team"),
+//    the next line only a name; or label and name on one line. Counts only with a phone number or
+//    e-mail address within the following lines.
+const CONTACT_LABEL_LINE = new RegExp('^(?:(?:Ihre?|Deine?|Unsere?)\\\\s+)?' + CONTACT_LABEL + '(?:\\\\s+[^:\\\\d]{0,45})?\\\\s*:?$', 'i');
+const NAME_LINE_END = '\\\\s*(?:$|[,|(\\\\/–-]|\\\\s(?:Tel\\\\b|Telefon|Fon\\\\b|Mobil|E-Mail|Mail\\\\b|\\\\+|\\\\(?0\\\\d))';
+const BARE_NAME_LINE = new RegExp('^(' + BARE_NAME + ')' + NAME_LINE_END);
+const CONTACT_INLINE_BARE = new RegExp('^(?:(?:Ihre?|Deine?|Unsere?)\\\\s+)?' + CONTACT_LABEL + '\\\\s*:\\\\s*(' + BARE_NAME + ')' + NAME_LINE_END);
+// 5) address block for the application, #480: a line ending in "an:" that asks to send the
+//    application ("Dann senden Sie Ihre Bewerbung bitte an:", "Bewerbungen bitte an", "Ihre
+//    Unterlagen richten Sie an:"; the colon is required), within the next two lines a name. Counts only with a phone number
+//    or e-mail address within the following lines; a company line before the name is skipped.
+//    Since #494 also a line that asks to turn to someone ("… wenden Sie sich bitte an:"), not
+//    "Anmelden Sie sich an:" (Graphify, PR #497).
+const APPLY_TO_LINE = /(?:Bewerbung|Unterlagen|Lebenslauf|senden|schicken|richten|\\bwenden|\\bmelden)[^\\n]{0,80}\\s(?:an|z\\.\\s?Hd\\.?)\\s*:$/i;
+// 6) #494, forms without salutation found in stored TheirStack ads. Each one counts only when the
+//    name looks like a person (common first name plus last name, see looksLikePersonName):
+//    "an Anna Muster unter 030 …" (the verb may stand at the end of the sentence),
+//    "steht Ihnen gerne Anna Muster unter Tel. 030 … zur Verfügung", also without a number
+//    ("steht dir Anna Muster gerne zur Verfügung"),
+//    "Dein Ansprechpartner ist unser Geschäftsführer, Max Muster.", "Ihre Ansprechpartnerinnen sind …"
+const PHONE_INTRO = '(?:(?:der|dieser)\\\\s+(?:Telefonnummer|Rufnummer|Nummer|Durchwahl)\\\\s+|Tel\\\\.?:?\\\\s*|Telefon:?\\\\s*)?';
+//    The sentence and the name stay on one line: "\\s" would also match the line break between
+//    two lines of the ad, also inside the phone number (Graphify, PR #497). The lines hold
+//    single blanks only (contactLines).
+const ONE_LINE = (src) => src.split('\\\\s').join(' ');
+const CONTACT_PERSON_UNDER = new RegExp(ONE_LINE('\\\\b(?:an|bei)\\\\s+(' + BARE_NAME + ')\\\\s+unter\\\\s+' + PHONE_INTRO + PHONE_ONE), 'g');
+const CONTACT_AVAILABLE = new RegExp(ONE_LINE('\\\\bsteh(?:t|en)\\\\s+(?:[Ii]hnen|[Dd]ir|[Ee]uch)\\\\s+(?:[a-zäöüß]+\\\\s+){0,3}(' + BARE_NAME + ')\\\\b(?:[^\\\\n]{0,60}?' + PHONE_ONE + '|\\\\s+(?:[a-zäöüß]+\\\\s+){0,3}zur\\\\s+Verfügung)'), 'g');
+const CONTACT_IS = new RegExp(STRONG_LABEL + '\\\\s+(?:ist|sind)\\\\s+[^\\\\n.:]{0,50}?(' + ONE_LINE(BARE_NAME) + ')(?=\\\\s*(?:[.,;(]|$|\\\\n)|\\\\s+(?:und|oder|unter|Tel\\\\b|Telefon))', 'g');
+// A word before the name that names the person's role ("Personalleiterin Anna Muster").
+const ROLE_BEFORE_NAME = /(leiter|leiterin|leitung|führer|führerin|inhaber|inhaberin|chef|chefin|kollege|kollegin|referent|referentin|manager|managerin|meister|meisterin|direktor|direktorin|recruiter|recruiterin|assistent|assistentin|bearbeiter|bearbeiterin|vorstand|prokurist|prokuristin)$/i;
+// A "surname" that is a trade or company word: "Hans Bau", "Peter Elektrotechnik" (assumption,
+// not from a source). The endings count only in a compound with at least three letters before
+// them ("Holzbau", "Gebäudereinigung"), so that a short surname is not caught; "Handel", "Haus",
+// "Hof", "Markt", "Dach" and "Garten" are left out because they are surnames as well (Graphify, PR #497).
+const TRADE_WORD = /^(bau|elektro|pflege|logistik|transporte?|immobilien|sanitär|heizung|reisen|touristik|catering|gastro|hotel|apotheke|praxis|klinik|werkstatt|autohaus|consulting|solutions|systems?|technik|services?|reinigung|montage|sanierung)$|[a-zäöüß]{3}(bau|technik|services?|reinigung|montage|sanierung|logistik)$/i;
+// 7) #494: a line ending in "Ihre Ansprechpartnerin" and, further down in the same block, a line
+//    that is only a person's name with a phone number or e-mail address right below it (the
+//    company's own address block often stands in between).
+const STRONG_LABEL_END = new RegExp('(?:^|\\\\s)(?:Ihre?|Deine?|Unsere?)\\\\s+' + STRONG_LABEL + '\\\\s*:?$', 'i');
+const ONLY_NAME_LINE = new RegExp('^(' + BARE_NAME + ')$');
+const CONTACT_FAR_LINES = 12;
+const CONTACT_DATA_BELOW_LINES = 4;
+const SALUTED_NAME_LINE = new RegExp('^(' + SALUTED_NAME + ')' + NAME_LINE_END);
+const PHONE_OR_MAIL = new RegExp(PHONE_ONE + '|[\\\\w.+-]+@[\\\\w-]+\\\\.[\\\\w.-]+');
+const CONTACT_LOOKAHEAD_LINES = 7;
+// Capitalised words that follow or replace a name in ads but are not part of one.
+const NOT_A_NAME = /^(unsere?|ihre?|ihnen|sie|deine?|wir|du|team|personal|personalabteilung|personalwesen|personalmanagement|personalreferat|bewerbung|bewerbungen|bewerbermanagement|telefon|telefonisch|tel|fon|fax|email|mail|kontakt|fragen|rückfragen|interesse|recruiting|recruiter|human|resources|karriere|abteilung|standort|adresse|anschrift|deutschland|informationen|weitere|bitte|jetzt|herrn?|frau|zentrale|sekretariat|verwaltung|geschäftsführung|geschäftsleitung|leitung|bereich|online|direkt|hier|gerne|allgemeine?|datenschutz|impressum|homepage|website|web|internet|mobil|whatsapp|jobs?|stellenangebot|stelle|ort|einsatzort|startdatum|kategorie|gmbh|montag|dienstag|mittwoch|donnerstag|freitag|uhr|über|name|vorname|nachname|funktion|filiale|geschäftsführer|geschäftsführerin|inhaber|inhaberin)$/i;
+// Place words that end a word: "Familienzentrum", "Musterschule" are no persons (#494, sample 2026-12-18).
+const PLACE_WORD_END = /(schule|zentrum)$/i;
+const ROLE_WORD = /(leitung|abteilung|management|direktor(in)?|referent(in)?|leiter(in)?|wesen|team|büro|service|partner(in)?)$/i;
+
+// Largest head count the ad itself states ("über 1.100 Mitarbeitern", "rund 480 Mitarbeitende").
+// char codes 160 and 8239 are no-break spaces used as thousands separator (no unicode escapes, see cleanText).
+const THOUSANDS_SEP = '[. ' + String.fromCharCode(160) + String.fromCharCode(8239) + ']';
+const SIZE_WORD = '(?:Mitarbeiter(?:\\\\\\\\?\\\\*innen|:innen|_innen|innen|n)?|Mitarbeitende[nr]?|Besch(?:ä|ae)ftigte[nr]?|Angestellte[nr]?|Kolleg(?:en|innen|:innen|\\\\\\\\?\\\\*innen))(?![a-zäöüß])';
+const SIZE_IN_TEXT = new RegExp('(?:^|[^\\\\d.,])(\\\\d{1,3}(?:' + THOUSANDS_SEP + '\\\\d{3})+|\\\\d{2,6})\\\\s*(?:\\\\+\\\\s*)?(?:(?:[a-zäöüß]+e[nrm]?|weltweit|rund|ca\\\\.?)\\\\s+){0,2}' + SIZE_WORD, 'g');
+// Numbers about other parties ("Kunden mit über 500 Mitarbeitern") or years ("seit 1990 Mitarbeiter …") do not count.
+const SIZE_OF_OTHERS = /(kunden|kundinnen|mandanten|klienten|auftraggeber|patienten|bewohner)[^.\\n]{0,40}$/i;
+const SIZE_IS_YEAR = /(seit|jahr|jahre|gegr(?:ü|ue)ndet)\\s*$/i;
+
+// Removes what a reader of the ad never sees: HTML comments and <script>/<style> blocks with their
+// content. Only visible text may yield a phone number, a contact or an e-mail address (Graphify,
+// PR #344). As in a browser, a block ends only at its own closing tag ("</scriptx>" does not end it),
+// "<script>" inside a comment opens no block, and a comment or block that is never closed hides the
+// rest of the text: rather too little text than a hidden address as contact.
+// Positions are taken from the text itself, never from a lower-cased copy ("İ" changes its length
+// there). One pass, no nested quantifiers.
+function dropHiddenBlocks(html) {
+  const s = String(html == null ? '' : html);
+  const open = /<!--|<(script|style)(?![a-z0-9-])/gi;
+  const closers = { script: /<\\/script(?![a-z0-9-])/gi, style: /<\\/style(?![a-z0-9-])/gi };
+  let out = '';
+  let from = 0;
+  let m;
+  while ((m = open.exec(s))) {
+    out += s.slice(from, m.index);
+    let end;
+    if (!m[1]) {
+      const close = s.indexOf('-->', open.lastIndex);
+      end = close < 0 ? -1 : close + 2;
+    } else {
+      const closer = closers[m[1].toLowerCase()];
+      closer.lastIndex = open.lastIndex;
+      end = closer.exec(s) ? s.indexOf('>', closer.lastIndex) : -1;
+    }
+    if (end < 0) return out;
+    from = end + 1;
+    open.lastIndex = from;
+  }
+  return out + s.slice(from);
+}
+
+// Character references the reader sees as plain characters: &nbsp;, &amp; and numeric ones such as
+// "&#64;" for "@" (Graphify, PR #344). One pass, after the tags are gone: a decoded "<" stays text,
+// and "&amp;#64;" stays "&#64;". Invalid numbers are left as they are.
+function decodeCharRefs(text) {
+  return text.replace(/&(?:(nbsp|amp)|#(x[0-9a-f]{1,6}|[0-9]{1,7}));/gi, (m, named, num) => {
+    if (named) return named === 'nbsp' ? ' ' : (named === 'amp' ? '&' : m);
+    const n = /^x/i.test(num) ? parseInt(num.slice(1), 16) : parseInt(num, 10);
+    return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : m;
+  });
+}
+
+function stripHtml(html) {
+  return decodeCharRefs(dropHiddenBlocks(html).replace(/<br\\s*\\/?>/gi, '\\n').replace(/<\\/(p|li|div|h\\d)>/gi, '\\n').replace(/<[^>]+>/g, ' '));
+}
+
+function lastLabelAt(re, s) {
+  let at = -1;
+  for (const m of s.matchAll(re)) at = m.index + m[0].length;
+  return at;
+}
+
+// #515: dialable phone numbers in the ad text, best first: numbers labelled as phone, then unlabelled
+// ones, then WhatsApp/SMS; numbers after a fax, tax, register or reference label are left out.
+// The label context ends at the previous number, so a label belongs only to the number right after it.
+// A line holding only the number takes its label from the end of the line above ("Telefon:\\n030 …").
+// A number ends before " / " or " - " followed by 0 or + (the next number starts there).
+function phonesInText(text) {
+  const s = String(text || '').replace(/[\\u00a0\\u202f\\u2007]/g, ' ');
+  const found = [];
+  let prevEnd = 0;
+  let prevBad = false;
+  for (const m of s.matchAll(PHONE_IN_TEXT)) {
+    // #533: "Fax 030 …, 030 …": a number listed right after a skipped one on the same line keeps its label.
+    const listed = prevBad && /^[ \\t,;\\/-]*(?:und|oder|bzw\\.?)?[ \\t,;\\/-]*$/i.test(s.slice(prevEnd, m.index));
+    const lineStart = s.lastIndexOf('\\n', m.index - 1) + 1;
+    let before = s.slice(Math.max(lineStart, prevEnd, m.index - PHONE_LABEL_WINDOW), m.index).toLowerCase();
+    if (!/[a-zäöü€]/.test(before) && lineStart > 0 && lineStart > prevEnd) {
+      const prevLineStart = s.lastIndexOf('\\n', lineStart - 2) + 1;
+      before = s.slice(Math.max(prevLineStart, prevEnd, lineStart - 1 - PHONE_LABEL_WINDOW), lineStart - 1).toLowerCase() + ' ' + before;
+    }
+    prevEnd = m.index + m[0].length;
+    const bad = lastLabelAt(PHONE_LABEL_BAD, before);
+    const good = lastLabelAt(PHONE_LABEL_GOOD, before);
+    const weak = lastLabelAt(PHONE_LABEL_WEAK, before);
+    const msg = lastLabelAt(PHONE_LABEL_MESSAGE, before);
+    prevBad = listed || (bad > -1 && bad > good && bad > msg);
+    if (prevBad) continue;
+    const rank = good > msg || (weak > msg && bad < 0) ? 0 : msg > -1 ? 2 : 1;
+    const phone = dialablePhone(m[0]);
+    if (phone) found.push({ phone, rank, at: m.index });
+  }
+  found.sort((a, b) => a.rank - b.rank || a.at - b.at);
+  return [...new Set(found.map((f) => f.phone))];
+}
+
+// #306: e-mail addresses printed in the ad text, lower case, in order of appearance, each once.
+// File names like "logo@2x.png" are not addresses.
+// The part before the @ may carry letters of any script ("müller@…") and has at most 64 characters;
+// it must not continue to the left, so an address is never stored shortened there. On the right the
+// address ends with the last letter of its ending (an ending has letters only, or the punycode
+// form "xn--…"): "max@firma.de-Team" gives "max@firma.de". A boundary on the right would drop such
+// addresses altogether. The length
+// limits and the look-behind also keep the search linear on long text without spaces (Graphify, PR #344).
+const EMAIL_IN_TEXT = /(?<![\\p{L}\\p{N}._%+-])[\\p{L}\\p{N}][\\p{L}\\p{N}._%+-]{0,63}@(?:[\\p{L}\\p{N}-]{1,63}\\.)+(?:xn--[a-z0-9]{2,59}|[a-z]{2,24})/giu;
+const EMAIL_FILE_ENDING = /\\.(png|jpe?g|gif|svg|webp|bmp|ico|pdf)$/;
+// Addresses that take no offer: automatic senders and the data protection contact.
+const EMAIL_NO_CONTACT = /^(no-?reply|do-?not-?reply|datenschutz[a-z0-9._-]*|dsb|privacy)@/;
+
+// Text that follows the address without a space must not end up in it (Graphify, PR #344):
+// - "…@firma.deWir freuen uns": an ending is written in one case, so it stops where lower case
+//   turns into upper case.
+// - "…@firma.de.Wir freuen uns": a capitalised word after one of the common endings written in
+//   lower case is cut off. A capitalised ending after a company name ("info@jobs.firma.De") stays.
+// Lower-case text glued on ("…firma.dewir", "…firma.de.wir") cannot be told apart from an ending
+// without a list of all valid endings and stays part of the address.
+const EMAIL_COMMON_ENDINGS = ['de', 'com', 'net', 'org', 'eu', 'at', 'ch', 'info', 'biz'];
+function dropGluedWord(email) {
+  const last = email.lastIndexOf('.');
+  const camel = email.slice(last + 1).match(/^\\p{Ll}{2,}(?=\\p{Lu})/u);
+  if (camel) return email.slice(0, last + 1 + camel[0].length);
+  const prev = email.lastIndexOf('.', last - 1);
+  if (prev < email.indexOf('@')) return email;
+  if (!/^\\p{Lu}\\p{Ll}+$/u.test(email.slice(last + 1))) return email;
+  return EMAIL_COMMON_ENDINGS.includes(email.slice(prev + 1, last)) ? email.slice(0, last) : email;
+}
+
+function emailsInText(text) {
+  const found = String(text || '').match(EMAIL_IN_TEXT) || [];
+  const all = found.map((e) => dropGluedWord(e).toLowerCase());
+  return [...new Set(all.filter((e) => !EMAIL_FILE_ENDING.test(e)))];
+}
+
+// The address an offer can go to: the first one in the text that is not an automatic sender or the
+// data protection contact; '' when there is none. Like the phone, never from outside the ad (ADR-0014 F1).
+function contactEmailInText(text) {
+  return emailsInText(text).find((e) => !EMAIL_NO_CONTACT.test(e)) || '';
+}
+
+// Drops street-like or numeric tokens that actors/regex sometimes append to names (F4).
+// STREET_TOKEN: a street without doubt. STREET_OR_SURNAME (#494, Graphify, PR #497): endings that
+// streets share with surnames ("Mühlenweg", "Hansaring", "Ring" - "Döring", "Hellweg", "Ring"). Such a
+// word stays when it can be the surname: every name word before it is a common first name, or
+// there is none ("Max Döring", "Herr Döring"); after another surname it is a street
+// ("Anna Muster Mühlenweg") and so it is before a house number ("Anna Hansaring 12").
+const STREET_TOKEN = /(str\\.?|straße|strasse|platz|allee|gasse|chaussee)$/i;
+const STREET_OR_SURNAME = /(weg|ring|damm|ufer)$/i;
+function cleanContactName(name) {
+  const isLead = (t) => /^(Frau|Herrn?)$/.test(t) || new RegExp('^' + PERSON_TITLE + '$').test(t);
+  const kept = [];
+  const before = [];
+  const all = cleanText(name).split(' ');
+  // Words between the name and "Str." or "Straße" are part of the street ("Hans-Sachs Str. 7"; #494, sample 2026-12-18).
+  // A street may have more words ("Hans Sachs Straße"): the name keeps its leading common first
+  // names and one surname, the rest goes with the street ("Anna Maria Muster Hans-Sachs Str." keeps
+  // "Anna Maria Muster"). A comma ends the name: "Anna Muster, Straße 5" keeps "Muster" (Graphify, PR #548).
+  const streetAt = all.findIndex((t) => /^(str\\.?|straße|strasse),?$/i.test(t));
+  const toStreet = new Set();
+  if (streetAt > 0) {
+    const core = [];
+    for (let i = 0; i < streetAt; i += 1) {
+      if (all[i] && !/\\d/.test(all[i]) && !isLead(all[i]) && !PARTICLE_WORD.test(all[i])) core.push(i);
+    }
+    const comma = core.findIndex((i) => /,$/.test(all[i]));
+    let firsts = 0;
+    while (firsts < core.length && FIRST_NAMES.has(all[core[firsts]].replace(/,$/, '').toLowerCase().split('-')[0])) firsts += 1;
+    // Words beyond the name go with the street; a name with no word left over keeps all its words.
+    const keep = comma >= 0 ? comma + 1 : Math.max(1, firsts > 0 ? firsts + 1 : 1);
+    core.slice(keep).forEach((i) => toStreet.add(i));
+  }
+  for (let i = 0; i < all.length; i += 1) {
+    const t = all[i];
+    if (!t || /\\d/.test(t) || STREET_TOKEN.test(t.replace(/,$/, '')) || toStreet.has(i)) continue;
+    const lead = isLead(t);
+    // A house number right after the word makes it a street ("Anna Hansaring 12").
+    const numbered = /^\\d/.test(all[i + 1] || '');
+    if (!lead && STREET_OR_SURNAME.test(t) && (numbered || !before.every((b) => FIRST_NAMES.has(b.toLowerCase().split('-')[0])))) continue;
+    // A comma ends the name and is not part of it ("Anna Muster, Straße 5"; Graphify, PR #548).
+    kept.push(t.replace(/,$/, ''));
+    if (!lead && !PARTICLE_WORD.test(t)) before.push(t.replace(/,$/, ''));
+  }
+  return /^(Frau|Herr)?$/.test(kept.join(' ')) ? '' : kept.join(' ');
+}
+
+// Markdown markers out, one trimmed entry per non-empty line.
+function contactLines(text) {
+  const marks = new RegExp('[*_#' + String.fromCharCode(96) + ']+', 'g');
+  return String(text == null ? '' : text).replace(/\\\\([*_])/g, '$1').replace(marks, '').split('\\n')
+    .map((l) => l.replace(/\\s+/g, ' ').trim().replace(/^[-•·–]\\s+/, '')).filter(Boolean);
+}
+
+// Cuts words after the name ("Frau Muster Telefon", "Anna Muster Personalabteilung") and rejects
+// candidates without a name left. needTwo: a name without salutation needs first and last name.
+function trimContactName(raw, needTwo) {
+  const tokens = cleanText(raw).replace(/^Herrn\\b/, 'Herr').split(' ');
+  const lead = [];
+  while (tokens.length && (/^(Frau|Herr)$/.test(tokens[0]) || new RegExp('^' + PERSON_TITLE + '$').test(tokens[0]))) lead.push(tokens.shift());
+  const isWord = (t) => NOT_A_NAME.test(t.replace(/[.,]$/, '')) || ROLE_WORD.test(t);
+  // Only a compound counts ("Musterschule"); the bare word "Schule" can be a surname (Graphify, PR #548).
+  const isPlace = (t) => { const w = t.replace(/[.,]$/, ''); return PLACE_WORD_END.test(w) && !/^(schule|zentrum)$/i.test(w); };
+  // Trailing words, place words and particles go: "Erika Muster Über", "Erika Muster von der" (#494, sample 2026-12-18).
+  while (tokens.length > 1 && (isWord(tokens[tokens.length - 1]) || isPlace(tokens[tokens.length - 1]) || PARTICLE_WORD.test(tokens[tokens.length - 1]))) tokens.pop();
+  // A place word in the middle of a name stays (a surname may end like that); a "name" of place words only is none.
+  if (!tokens.length || tokens.some(isWord) || tokens.every(isPlace)) return '';
+  if (needTwo && tokens.filter((t) => !PARTICLE_WORD.test(t)).length < 2) return '';
+  const cleaned = cleanContactName(lead.concat(tokens).join(' '));
+  // cleanContactName can drop a street word; a name without salutation still needs two words (Graphify, PR #548).
+  const words = cleaned.split(' ').filter((t) => t && !/^(Frau|Herr)$/.test(t) && !new RegExp('^' + PERSON_TITLE + '$').test(t) && !PARTICLE_WORD.test(t));
+  if (needTwo && words.length < 2) return '';
+  return cleaned;
+}
+
+// A "name" made only of words from the company name is the company line, not a person. Exception
+// since #480 (decision Denis, 2026-12-16, way 1): a salutation, or a first word that is a common
+// first name, makes it a person - the owner of "KFZ Reparaturen Michael Krüschet" is "Michael
+// Krüschet", while "Testbau Muster" stays the company line of "Testbau Muster Bau GmbH".
+// The list is common first names in Germany (assumption, not from a source); a rare first name
+// is missing, then the line stays out (no name rather than a wrong one). Extended in #494 after
+// four of five names in a second sample of stored ads were missing. Left out on purpose because
+// they are also ordinary words, places or company words: August, Rosa, Otto, Wolf, Falk, Meta, Hagen.
+const FIRST_NAMES = new Set((
+  'aaron achim adam adrian ahmet albert alex alexa alexander alexandra alfred ali alina alois ' +
+  'amelie amir ana anastasia andre andrea andreas andrej andré andy anett angela angelika anja ' +
+  'anke ann anna anne annett annette annika antje anton antonia ariane armin arne arnold arthur ' +
+  'artur astrid axel barbara bastian beate beatrice beatrix benedict benedikt benjamin benno benny ' +
+  'bernd bernhard berta bettina bianca birgit bjoern björn bodo boris brigitte britta bruno burak ' +
+  'bärbel can carina carl carla carmen carola carolin caroline carsten cathrin catrin celine cem ' +
+  'charlotte chiara christa christel christian christiane christin christina christine christof ' +
+  'christoph christopher cindy claire clara claudia claus clemens conny conrad constanze corinna ' +
+  'cornelia cornelius dagmar damian dana daniel daniela danijel dario darko david denis denise ' +
+  'deniz dennis detlef diana dieter dietmar dirk dominik doreen doris dorothea dustin dörte ' +
+  'eckhard edda edgar edin edith eduard edwin egon elena elfriede elias elif elisa elisabeth elke ' +
+  'ella ellen elmar elvira emil emilia emily emine emir emma enrico erhard eric erich erik erika ' +
+  'ernst erwin esra esther eugen eva eveline evelyn ewald fabian falko fatih fatma felix ferdinand ' +
+  'finn fiona florian frank franz franziska frauke fred frederic frederik frederike frieda ' +
+  'friederike friedhelm friedrich fritz gabi gabriel gabriele georg gerald gerd gerda gerhard ' +
+  'gerlinde gernot gero gerrit gertrud gesa gina gisela goran gottfried gregor greta grit gudrun ' +
+  'guido gunnar günter günther hakan hanna hannah hannelore hannes hans harald hartmut hasan ' +
+  'hedwig heidi heidrun heike heiko heiner heinrich heinz helena helene helga helge helmut hendrik ' +
+  'henning henri henriette henrik henrike henry herbert hermann hilde hilmar holger horst hubert ' +
+  'hugo hüseyin ibrahim ida igor ilka ilona ilse imke ina ines inga inge ingo ingolf ingrid insa ' +
+  'irene irina iris irmgard isabel isabell isabella isabelle ivan ivana ivo jacqueline jakob jan ' +
+  'jana janina janine janis jannik jannis jaqueline jasmin jasmina jeanette jeannette jennifer ' +
+  'jenny jens jeremy jessica jo joachim jochen joerg johann johanna johannes jonas jonathan josef ' +
+  'josefine josephine joshua judith jule julia julian juliana juliane justin jutta jörg jörn ' +
+  'jürgen kai kaja karen karin karl karla karola karolina karsten katarina katharina kathi ' +
+  'kathleen kathrin kati katja katrin kemal kerstin kevin kilian kim kira kirsten klara klaus knut ' +
+  'konrad kornelia kristin kristina kurt lara larissa lars laura lea lena leni lennart leo leon ' +
+  'leonard leonhard leonie leonore levin liane lilli lilly lina linda linus lisa lore lorenz ' +
+  'lothar lotte louis luca lucas lucia lucie ludwig luis luisa luise lukas lutz lydia madeleine ' +
+  'madita madlen magdalena maik maike maja malte mandy manfred manja manuel manuela mara marc ' +
+  'marcel marcell marco marcus mareike marek maren margarete margit margot maria marianne marie ' +
+  'marina mario marion marit marita marius mark marko markus marleen marlen marlene marlies marta ' +
+  'martha martin martina marvin mathias mathilde mats matteo matthias maurice max maximilian ' +
+  'mechthild mehmet meike melanie melina melissa merle merve mia michael michaela michelle milena ' +
+  'mirco miriam mirjam mirko mohamed mona monika monique moritz murat mustafa nadin nadine nadja ' +
+  'nancy natalia natalie natascha nathalie nele nelly nick nico nicola nicolas nicole niklas niko ' +
+  'nikola nikolai nikolaus nils nina noah noemi nora norbert olaf olga oliver oskar ozan pamela ' +
+  'pascal patricia patrick paul paula pauline peggy peter petra philip philipp phillip pia piotr ' +
+  'rafael raimund rainer ralf ralph ramona raphael rebecca rebekka regina reiner reinhard reinhold ' +
+  'renata renate rene rené ricarda richard rico rike rita robby robert robin roland rolf roman ' +
+  'romy ronald ronja ronny rosemarie roswitha ruben rudolf ruth rüdiger sabine sabrina samuel ' +
+  'sandra sandy sara sarah sascha saskia sebastian selin selina serkan sibel sibylle siegfried ' +
+  'sigrid silja silke silvana silvia silvio simon simone sina sofia solveig sonja sophia sophie ' +
+  'stefan stefani stefanie stefano steffan steffen steffi stephan stephanie steven susann susanna ' +
+  'susanne svea sven svenja svetlana swantje swen sybille sylvia sönke tabea tamara tanja tatjana ' +
+  'teresa thea theo theresa therese thilo thomas thore thorsten til till tilo tim timo tina tobias ' +
+  'tom tomislav toni tony torben torsten udo ulf uli ulla ulrich ulrike ursula uta ute uwe ' +
+  'valentin valentina valerie vanessa veit vera verena veronika viktor viktoria vincent vivian ' +
+  'vivien volker walter waltraud werner wiebke wilhelm willi wilma winfried wolfgang wolfram xaver ' +
+  'yannick yannik yasemin yusuf yvonne zeynep zoe '
+).trim().split(' '));
+function isCompanyLine(name, company) {
+  const comp = cleanText(company).toLowerCase();
+  const tokens = cleanText(name).toLowerCase().split(' ').filter((t) => t.length > 2);
+  if (!comp || !tokens.length || !tokens.every((t) => comp.includes(t))) return false;
+  if (/^(Frau|Herrn?)\\s/.test(cleanText(name))) return false;
+  // The line is the whole company name without the legal form ("Peter Lustig" for "Peter Lustig
+  // GmbH"): owner or company line cannot be told apart, so no name (Graphify, PR #481).
+  const LEGAL = new RegExp('^(?:' + LEGAL_WORDS.source.replace(/^\\\\b\\(|\\)\\\\b$/g, '') + ')$');
+  const compWords = comp.split(/[^a-zäöüß0-9]+/).filter((t) => t && !LEGAL.test(t));
+  const nameWords = cleanText(name).toLowerCase().split(/[^a-zäöüß0-9]+/).filter(Boolean);
+  if (nameWords.every((t) => compWords.includes(t)) && compWords.every((t) => nameWords.includes(t))) return true;
+  return !looksLikePersonName(name);
+}
+
+// First and last name, first one a common first name: "Michael Krüschet", "Anna von Test".
+// Not "Thomas Schmidt Elektro" (a third word) and not "Testbau Muster" (Graphify, PR #481).
+function looksLikePersonName(name) {
+  const words = cleanText(name).split(' ').filter((t) => !new RegExp('^' + PERSON_TITLE + '$').test(t));
+  const core = words.filter((t) => !PARTICLE_WORD.test(t));
+  // A double first name counts by its first part ("Hans-Peter").
+  return core.length === 2 && FIRST_NAMES.has(core[0].toLowerCase().split('-')[0]);
+}
+
+// True when a phone number or e-mail address stands in the line at index at or in the lines after it.
+function contactDataNear(plain, at) {
+  const start = plain.lastIndexOf('\\n', at) + 1;
+  return PHONE_OR_MAIL.test(plain.slice(start).split('\\n').slice(0, CONTACT_LOOKAHEAD_LINES).join('\\n'));
+}
+
+// Contact person printed in the ad text, '' when none is recognised. company (optional) keeps the
+// company line of an address block from being read as a person.
+// A last word that the text continues with "-Str." or " Straße" belongs to the address, not the
+// name: "Petra Muster Hans-Sachs-Str. 7" gives "Petra Muster" (#494, sample 2026-12-18).
+function contactInText(text, company) {
+  const name = contactInTextRaw(text, company);
+  const parts = name.split(' ');
+  if (parts.length < 3) return name;
+  // Only the name itself followed by the street counts, not the same word elsewhere in the ad (Graphify, PR #548).
+  // The last word goes only when every place with the full name is followed by the street: a street
+  // named like the contact elsewhere in the ad keeps the name (Graphify, PR #548, second round).
+  const escaped = parts.map((p) => p.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&')).join('\\\\s+');
+  const plain = contactLines(text).join('\\n');
+  const at = new RegExp('(?<![A-Za-zÄÖÜäöüß])' + escaped + '(?![A-Za-zÄÖÜäöüß])', 'g');
+  const street = /^(?:-|[ \\t])(?:Str\\.|Straße|Strasse)(?![A-Za-zÄÖÜäöüß])/;
+  const places = [...plain.matchAll(at)];
+  const allStreet = places.length > 0 && places.every((m) => street.test(plain.slice(m.index + m[0].length)));
+  // Same rule as cleanContactName: leading common first names and one surname stay ("Herr Anna Muster Str. 5"
+  // keeps "Muster"); only a word after them goes with the street (Graphify, PR #548, fifth round).
+  const core = parts.filter((t) => !/^(Frau|Herr)$/.test(t) && !new RegExp('^' + PERSON_TITLE + '$').test(t) && !PARTICLE_WORD.test(t));
+  let firsts = 0;
+  while (firsts < core.length && FIRST_NAMES.has(core[firsts].toLowerCase().split('-')[0])) firsts += 1;
+  const beyondName = core.length > Math.max(1, firsts + 1);
+  return allStreet && beyondName ? parts.slice(0, -1).join(' ') : name;
+}
+
+function contactInTextRaw(text, company) {
+  const lines = contactLines(text);
+  const plain = lines.join('\\n');
+  // Every candidate is checked; a rejected one does not hide a later one (Graphify, PR #280).
+  for (const c of plain.matchAll(CONTACT_AFTER_LABEL)) {
+    const name = trimContactName(c[3], false);
+    if (!name) continue;
+    const sameSentence = /^[\\s:–-]*$/.test(c[2]) || !/\\n|[.?!](?:\\s|$)/.test(c[2]);
+    const before = plain.slice(plain.lastIndexOf('\\n', c.index) + 1, c.index);
+    const heading = c[1] === 'Kontakt' && /^(?:(?:Ihre?|Deine?|Unsere?)\\s+)?$/i.test(before) && /^\\s*:?\\s*\\n/.test(c[2]);
+    const sure = STRONG_LABEL_ONLY.test(c[1]) || sameSentence || heading;
+    if (sure || contactDataNear(plain, c.index + c[1].length + c[2].length)) return name;
+  }
+  for (const c of plain.matchAll(CONTACT_BEFORE_PHONE)) {
+    const name = trimContactName(c[1], false);
+    if (name) return name;
+  }
+  for (const re of [CONTACT_TURN_TO, CONTACT_CALL_AT, CONTACT_LABEL_THEN_PHONE]) {
+    const m = plain.match(re);
+    const name = m ? trimContactName(m[1], true) : '';
+    if (name && !isCompanyLine(name, company)) return name;
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    const inline = lines[i].match(CONTACT_INLINE_BARE);
+    const below = !inline && CONTACT_LABEL_LINE.test(lines[i]) && lines[i + 1] ? lines[i + 1].match(BARE_NAME_LINE) : null;
+    const hit = inline || below;
+    const name = hit ? trimContactName(hit[1], true) : '';
+    if (!name || isCompanyLine(name, company)) continue;
+    if (PHONE_OR_MAIL.test(lines.slice(i, i + CONTACT_LOOKAHEAD_LINES).join('\\n'))) return name;
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!APPLY_TO_LINE.test(lines[i])) continue;
+    if (!PHONE_OR_MAIL.test(lines.slice(i + 1, i + 1 + CONTACT_LOOKAHEAD_LINES).join('\\n'))) continue;
+    for (const line of lines.slice(i + 1, i + 3)) {
+      const saluted = line.match(SALUTED_NAME_LINE);
+      const bare = saluted ? null : line.match(BARE_NAME_LINE);
+      // Without a salutation the name must look like a person: the address block often holds the
+      // company line, also when the company name is not known (Graphify, PR #481).
+      const bareName = bare ? trimContactName(bare[1], true) : '';
+      const name = saluted ? trimContactName(saluted[1], false) : looksLikePersonName(bareName) ? bareName : '';
+      if (name && !isCompanyLine(name, company)) return name;
+    }
+  }
+  for (const re of [CONTACT_IS, CONTACT_AVAILABLE, CONTACT_PERSON_UNDER]) {
+    for (const m of plain.matchAll(re)) {
+      const name = personIn(m[1]);
+      if (name && !isCompanyLine(name, company)) return name;
+    }
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!STRONG_LABEL_END.test(lines[i])) continue;
+    for (let j = i + 1; j < lines.length && j <= i + CONTACT_FAR_LINES; j += 1) {
+      const only = lines[j].match(ONLY_NAME_LINE);
+      const name = only ? personIn(only[1]) : '';
+      if (!name || isCompanyLine(name, company)) continue;
+      if (PHONE_OR_MAIL.test(lines.slice(j + 1, j + 1 + CONTACT_DATA_BELOW_LINES).join('\\n'))) return name;
+    }
+  }
+  return '';
+}
+
+// The person in a candidate of the forms 6) and 7): first and last name, the first one a common
+// first name. Only words that name a role may stand before the name and are skipped
+// ("Personalleiterin Anna Muster"); any other word before it makes the candidate a company or a
+// place ("Edeka Michael Muster", "Haus Anna Katharina"). No person: a candidate with a street word
+// or a digit ("Konrad Adenauer Platz" - cleanContactName would leave the name of the street) and
+// a "surname" that is a trade word ("Hans Bau") (Graphify, PR #497).
+function personIn(raw) {
+  const tokens = cleanText(raw).split(' ');
+  if (cleanContactName(raw).split(' ').length !== tokens.length) return '';
+  let i = 0;
+  while (i < tokens.length - 2 && ROLE_BEFORE_NAME.test(tokens[i])) i += 1;
+  const name = trimContactName(tokens.slice(i).join(' '), true);
+  if (!name || !looksLikePersonName(name)) return '';
+  return TRADE_WORD.test(name.split(' ').pop()) ? '' : name;
+}
+
+// Largest number of employees the ad text states, or null. A hint for a human, never a fact:
+// the number can describe the group the company belongs to (which ADR-0014 excludes as well).
+function sizeInText(text) {
+  const t = String(text == null ? '' : text);
+  let max = null;
+  let m;
+  SIZE_IN_TEXT.lastIndex = 0;
+  while ((m = SIZE_IN_TEXT.exec(t))) {
+    const before = t.slice(Math.max(0, m.index - 60), m.index + 1);
+    if (SIZE_OF_OTHERS.test(before) || SIZE_IS_YEAR.test(before)) continue;
+    const n = Number(m[1].replace(/\\D/g, ''));
+    if (Number.isFinite(n) && (max === null || n > max)) max = n;
+  }
+  return max;
+}
+
+// Returns an object in the shape normalizePosting() reads.
+function mapApifyItem(source, o) {
+  const it = o || {};
+  if (source === 'stellenanzeigen') {
+    const text = stripHtml(it.description_full || it.description_md || it.description_html || '');
+    const name = [it.contact_salutation, it.contact_firstname, it.contact_lastname].map(cleanText).filter(Boolean).join(' ');
+    return {
+      id: it.id, url: it.source_url || it.job_url, title: it.title, company: it.company || it.company_name,
+      description: text, location: it.work_address || it.location, city: it.location,
+      datePosted: it.posted_at || it.posted_at_datetime,
+      contact_name: cleanContactName(name) || contactInText(text, it.company || it.company_name), contact_role: it.contact_position,
+      contact_phone: it.contact_phone || phonesInText(it.contact_raw || text)[0] || '',
+      contact_email: it.contact_email, companyUrl: it.company_url,
+    };
+  }
+  if (source === 'stepstone') {
+    const c = it.company || {};
+    const loc = it.location || {};
+    const text = stripHtml((it.textSections || []).map((s) => (s && s.content) || '').join('\\n'));
+    return {
+      id: it.id != null ? String(it.id) : '', url: it.url, title: it.title, company: c.name,
+      description: text, city: loc.location, postalCode: loc.postCode, location: loc.addressText,
+      datePosted: it.datePosted, company_size: c.employees,
+      contact_name: contactInText(text, c.name), contact_phone: phonesInText(text)[0] || '',
+      companyUrl: c.website, company_address: c.address,
+    };
+  }
+  if (source === 'indeed') {
+    const text = stripHtml(it.descriptionHTML || it.description || '');
+    return {
+      id: it.id, url: it.url, title: it.positionName, company: it.company,
+      description: text, location: it.location,
+      // postedAt is relative text ("vor 3 Tagen") → not mapped; published_at stays empty.
+      contact_name: contactInText(text, it.company), contact_phone: phonesInText(text)[0] || '',
+    };
+  }
+  return {};
+}
+
+// ---- #253: TheirStack as provider (ADR-0030) ----
+// The source of a posting is the portal the ad was found on, never "theirstack": the agent names
+// the portal, the provider stays internal (owner decision 2026-12-09). Field meanings as documented
+// by TheirStack (webhook job.new, read 2026-12-10): source_url = the URL TheirStack read the ad
+// from, url = URL of the job post, final_url = the ad on the company's career page.
+// #306 (owner decision 2026-12-10): when TheirStack read the ad on a site that is no permitted portal
+// (an aggregator, or any other site) but the job post itself stands on a permitted portal, the ad
+// counts for that portal and its URL there is stored: what decides is where the ad stands, not
+// what kind of site it was found on. A permitted portal in source_url always wins.
+
+// TheirStack often reports too few employees; a number below this counts as unknown (owner
+// decision 2026-12-10). Only "above SIZE_MAX" excludes. Size hints from other sources keep 10–249.
+const THEIRSTACK_SIZE_TRUSTED_FROM = 10;
+const HIRING_TEAM_TEXT_MAX = 5000;
+const FUNDORT_PORTALS = [
+  ['indeed', /(^|\\.)indeed\\.[a-z]{2,3}(\\.[a-z]{2})?$/],
+  ['stepstone', /(^|\\.)stepstone\\.[a-z]{2,3}$/],
+  ['stellenanzeigen', /(^|\\.)stellenanzeigen\\.de$/],
+  ['linkedin', /(^|\\.)linkedin\\.com$/],
+];
+
+function urlHost(url) {
+  const m = cleanText(url).toLowerCase().match(/^(?:[a-z]+:\\/\\/)?(?:www\\.)?([a-z0-9.-]+\\.[a-z]{2,})(?:[:/?#]|$)/);
+  return m ? m[1] : '';
+}
+
+// { host, portal }: portal is an id from FUNDORT_PORTALS or '' when the host is not a known portal.
+function portalOfUrl(url) {
+  const host = urlHost(url);
+  const hit = host ? FUNDORT_PORTALS.find(([, re]) => re.test(host)) : null;
+  return { host, portal: hit ? hit[0] : '' };
+}
+
+// One line per person: name – role – LinkedIn URL. Stored for comparison only (owner decision
+// 2026-12-10); never a contact for the call (ADR-0014 F1).
+function hiringTeamText(team) {
+  return (Array.isArray(team) ? team : []).map((m) => {
+    const x = m || {};
+    return [x.full_name || x.first_name, x.role, x.linkedin_url].map(cleanText).filter(Boolean).join(' – ');
+  }).filter(Boolean).join('\\n').slice(0, HIRING_TEAM_TEXT_MAX);
+}
+
+// o: one TheirStack job record. opts: { allowedSources } = the campaign's permitted portals (optional).
+// Returns { source, item, errors, extra }: item has the shape normalizePosting() reads, source goes
+// into its ctx. An unknown portal leaves source empty, so normalizePosting reports source_not_permitted.
+function mapTheirStackItem(o, opts) {
+  const it = o || {};
+  const co = it.company_object || {};
+  const found = portalOfUrl(it.source_url || it.url);
+  const post = portalOfUrl(it.url);
+  // The job post's own portal counts only when the place it was found is not a permitted portal.
+  const viaPost = !SOURCES.includes(found.portal) && SOURCES.includes(post.portal);
+  const portal = viaPost ? post.portal : found.portal;
+  const adUrl = viaPost ? it.url : (it.source_url || it.url);
+  const errors = [];
+  // LinkedIn ads stay out (ADR-0015), whichever of the two URLs points there.
+  const linkedin = [it.source_url, it.url].some((u) => portalOfUrl(u).portal === 'linkedin');
+  if (linkedin) errors.push('linkedin_excluded');
+  const source = !linkedin && SOURCES.includes(portal) ? portal : '';
+  const allowed = opts && opts.allowedSources;
+  if (source && Array.isArray(allowed) && !allowed.includes(source)) errors.push('fundort_not_allowed');
+  const text = stripHtml(it.description || '');
+  const employees = typeof co.employee_count === 'number' ? co.employee_count : null;
+  const sizeHint = employees !== null && employees >= THEIRSTACK_SIZE_TRUSTED_FROM ? String(employees) : '';
+  const count30 = typeof co.num_jobs_last_30_days === 'number' ? co.num_jobs_last_30_days : null;
+  const exclusions = [];
+  if (co.is_recruiting_agency === true) exclusions.push('personaldienstleister');
+  if (count30 !== null && count30 > MAX_POSTINGS_PER_COMPANY) exclusions.push('zu_viele_anzeigen');
+  const domain = it.company_domain || co.domain || '';
+  return {
+    source,
+    item: {
+      // "ts-" keeps the key apart from ids the portal's own scraper would deliver.
+      id: it.id != null ? 'ts-' + it.id : '', url: adUrl, title: it.job_title,
+      company: co.name || it.company, description: text,
+      city: it.location, postalCode: it.postal_code, location: it.long_location || it.location,
+      datePosted: it.date_posted,
+      // Phone, e-mail and contact person only from the ad text (ADR-0014 F1); hiring_team is never used here.
+      contact_name: contactInText(text, co.name || it.company), contact_phone: phonesInText(text)[0] || '',
+      contact_email: contactEmailInText(text),
+      companyUrl: domain, company_url_source: domain ? 'theirstack' : '',
+      company_size: sizeHint,
+    },
+    errors,
+    extra: {
+      provider: 'theirstack', theirstack_id: it.id != null ? it.id : null, fundort_host: found.host,
+      url: cleanText(it.url), final_url: cleanText(it.final_url),
+      online: !it.closed_at, closed_at: it.closed_at || '',
+      employee_count: employees, size_source: sizeHint ? 'theirstack' : '',
+      posting_count_30d: count30, exclusions,
+      hiring_team_text: hiringTeamText(it.hiring_team),
+    },
+  };
+}
+
+// ---- Lead creation from Firmen + Stellenanzeigen (OPEN_ITEMS backlog, ADR-0015) ----
+// Input rows are flat Airtable records (field names as in airtable/schema.json).
+// Never sets Wählbar on: a lead becomes dialable only when a human ticks it (and it is eligible).
+// Existing leads: only lead-intelligence fields are updated; Status, Wählbar, DNC, call data stay untouched.
+// New leads: created only for eligible / needs_review companies (blocked companies create no lead).
+
+const LEAD_BUILD_VERSION = '2026-12-10.1';
+
+// ---- #215: each lead belongs to exactly one campaign (ADR-0028, decision 6) ----
+// A campaign can take new leads when it is Aktiv (Test only for test data), has started and has not
+// ended, and has at least one active Lead-Regel that fits the company's postings. Fit today means:
+// Quellen (empty = all) contains a source of an online posting, and the newest posting's age is inside
+// "Anzeige Alter von/bis Tage". Since #216 the rule's size range, max postings per company and extra
+// exclusions decide the fit too (ruleParams); since #215 also "Anrufbar Tage nach Abruf".
+// The lowest Priorität wins (1 = first; empty = last), then the Kampagnen-ID. A lead that already has
+// a campaign keeps it: when a lead may move to another campaign is the owner's decision (#215, #73).
+const CAMPAIGN_ASSIGN_VERSION = '2026-12-11.1';
+
+function campaignOpen(c, test, today) {
+  const day = (v) => String(v || '').slice(0, 10);
+  return !!c && (c['Status'] === 'Aktiv' || (test && c['Status'] === 'Test'))
+    && !!day(c['Start']) && day(c['Start']) <= today && (!day(c['Ende']) || day(c['Ende']) >= today);
+}
+
+function ruleFits(rule, postings, now, company) {
+  if (!rule || rule['Aktiv'] !== true) return false;
+  const rp = ruleParams(rule);
+  const c = company || {};
+  // extra exclusions decide the fit too, so the next campaign can take the company (Graphify, #275)
+  if (blocklistHit(c.name, rp.extraExclusions)) return false;
+  if ((c.posting_count != null ? c.posting_count : postings.length) > rp.maxPostings) return false;
+  const size = parseSize(c.size_hint);
+  if (size && (size.max < rp.sizeMin || size.min > rp.sizeMax)) return false;
+  const live = postings.filter((p) => p.online);
+  const sources = arr(rule['Quellen']).map((x) => cleanText(x).toLowerCase()).filter(Boolean);
+  if (sources.length && !live.some((p) => sources.includes(p.source))) return false;
+  // #215: a rule with "Anrufbar Tage nach Abruf" takes no company whose ads were last seen longer ago,
+  // and measures the ad's age on the day it was last seen instead of today
+  if (rp.callableDays !== null) {
+    const seen = postings.map((p) => p.last_seen_at || p.fetched_at || '').filter(Boolean).sort().pop();
+    const since = seen ? daysBetween(seen, now) : null;
+    if (since === null || since > rp.callableDays) return false;
+  }
+  // same values as the eligibility gate (ruleParams): empty "bis" = 30 days (Graphify, #275)
+  const from = rp.minAgeDays;
+  const to = rp.maxAgeDays;
+  if (from === null && to === null) return true;
+  // #215: age unknown under a minimum age: the rule takes the company, the gate sends it to a human
+  if (adAgeNeedsHuman(rp, postings)) return true;
+  const age = adAge(postings, now, rp.callableDays !== null);
+  if (age === null) return false;
+  return (from === null || age >= from) && (to === null || age <= to);
+}
+
+// Active rules of one campaign, stable order (rule name, then id).
+function rulesOf(rules, campaignId) {
+  return (rules || []).filter((r) => r && r['Aktiv'] === true && arr(r['Kampagne']).includes(campaignId))
+    .sort((a, b) => cleanText(a['Regel']).localeCompare(cleanText(b['Regel'])) || String(a.id).localeCompare(String(b.id)));
+}
+
+// campaigns, rules: flat Airtable rows (Kampagnen, Lead-Regeln). company: { size_hint, posting_count }.
+// Returns { id, rule } of the winning campaign and its first fitting rule, or { id: '', rule: null }.
+function pickCampaign(campaigns, rules, postings, test, now, company) {
+  const today = String(now).slice(0, 10);
+  const hits = [];
+  for (const c of campaigns || []) {
+    if (!campaignOpen(c, test, today)) continue;
+    const rule = rulesOf(rules, c.id).find((r) => ruleFits(r, postings, now, company));
+    if (rule) hits.push({ c: c, rule: rule });
+  }
+  const prio = (c) => (typeof c['Priorität'] === 'number' ? c['Priorität'] : Infinity);
+  hits.sort((a, b) => prio(a.c) - prio(b.c) || cleanText(a.c['Kampagnen-ID']).localeCompare(cleanText(b.c['Kampagnen-ID'])));
+  return hits.length ? { id: hits[0].c.id, rule: hits[0].rule } : { id: '', rule: null };
+}
+
+// Rule for a lead that already has a campaign: first fitting active rule, else the first active one.
+function ruleForCampaign(rules, campaignId, postings, now, company) {
+  const own = rulesOf(rules, campaignId);
+  return own.find((r) => ruleFits(r, postings, now, company)) || own[0] || null;
+}
+
+function arr(v) { return Array.isArray(v) ? v : (v == null || v === '' ? [] : [v]); }
+
+function postingFromRow(r) {
+  return {
+    id: r.id, source: cleanText(r['Quelle']), title: cleanText(r['Titel']), source_url: cleanText(r['URL']),
+    published_at: r['Veröffentlicht am'] || '', fetched_at: r['Abgerufen am'] || '', last_seen_at: r['Zuletzt gesehen'] || '',
+    online: r['Online'] === true, language: cleanText(r['Sprache']), contact_name: cleanText(r['Kontakt Name']),
+    contact_role: cleanText(r['Kontakt Rolle']), contact_phone: cleanText(r['Kontakt Telefon']), contact_email: cleanText(r['Kontakt E-Mail']),
+    firm_ids: arr(r['Firma']), test: r['Testdaten'] === true,
+    // #279: head count the ad text states (null when none); needs the field Anzeigentext in the read
+    size_in_text: sizeInText(r['Anzeigentext']),
+  };
+}
+
+// firmen, anzeigen, leads: flat Airtable rows with id.
+// opts: { now (ISO), shortageTerms, blocklist, campaigns, leadRules } (campaigns/leadRules: #215; missing = no campaign)
+// Returns { create: [fields], update: [{id, ...fields}], skipped: [{firma_id, name, reasons}] }
+function buildLeadRows(firmen, anzeigen, leads, opts) {
+  const now = opts && opts.now;
+  if (!now) throw new Error('buildLeadRows: now fehlt');
+  const postings = (anzeigen || []).map(postingFromRow);
+  const ls = leads || [];
+  const out = { create: [], update: [], skipped: [] };
+  for (const f of firmen || []) {
+    const allPs = postings.filter((p) => p.firm_ids.includes(f.id));
+    const byLink = ls.find((l) => arr(l['Firma (Datensatz)']).includes(f.id));
+    const key = cleanText(f['Firmen-Schlüssel']);
+    const byKey = !byLink && key ? ls.filter((l) => cleanText(l['Firmen-Schlüssel']) === key) : [];
+    const byNewest = (list) => list.slice().sort((a, b) => String(b.last_seen_at || b.fetched_at).localeCompare(String(a.last_seen_at || a.fetched_at)));
+    // #515: only dialable numbers count for the lead's phone and for matching by phone.
+    const phoneOf = (list) => { const w = list.find((p) => dialablePhone(p.contact_phone)); return w ? dialablePhone(w.contact_phone) : ''; };
+    const firmPhone = String(f['Telefone'] || '').split('\\n').map(dialablePhone).find(Boolean) || '';
+    // The match with existing leads uses all ads, as before #320: a lead found so far stays found.
+    const matchPhone = phoneOf(byNewest(allPs)) || firmPhone;
+    const byPhone = !byLink && !byKey.length && matchPhone ? ls.filter((l) => normPhone(l['Telefon']) === matchPhone) : [];
+    const existing = byLink || (byKey.length === 1 ? byKey[0] : null) || (byPhone.length === 1 ? byPhone[0] : null);
+    // #320: a new lead is built from the regular ads only (title, contact, phone, signals, campaign).
+    // A lead that already exists is judged from all ads as before: nothing is changed in retrospect.
+    const ps = existing ? allPs : allPs.filter((p) => !trainingAdKind(p.title));
+    const newest = byNewest(ps);
+    const phone = existing ? matchPhone : (phoneOf(newest) || firmPhone);
+    const ex = existing || {};
+    const lead = { phone_from_ad: phone, status: cleanText(ex['Status']), next_step: cleanText(ex['Nächster Schritt']), dnc: ex['DNC'] === true };
+    const company = {
+      name: cleanText(f['Name']), size_hint: cleanText(f['Größe']), legal_form: cleanText(f['Rechtsform']),
+      exclusions: [...arr(f['Ausschlüsse']), ...detectExclusions(f['Name'], allPs.map((p) => p.title), opts && opts.blocklist)],
+      match_status: cleanText(f['Abgleich']) || 'ok', dnc: f['DNC'] === true, posting_count: allPs.length,
+      // all postings, also closed ones and training ads: the head count describes the company, like the exclusions above
+      size_in_text: allPs.reduce((mx, p) => (typeof p.size_in_text === 'number' && p.size_in_text > mx ? p.size_in_text : mx), 0) || null,
+    };
+    // Testdaten an Firma, Anzeige oder am Lead, der fest mit dieser Firma verknüpft ist (Graphify, PR #270).
+    // Nicht bei Treffer nur über Telefon/Firmen-Schlüssel: sonst käme eine echte Firma in eine Test-Kampagne (PR #276).
+    const test = f['Testdaten'] === true || allPs.some((p) => p.test) || (!!byLink && byLink['Testdaten'] === true);
+    // #215: keep an existing campaign; otherwise assign one (also to existing leads without campaign).
+    // #216: the campaign's Lead-Regel sets the eligibility parameters; no rule = defaults.
+    const kept = arr(ex['Kampagne'])[0] || '';
+    const rules = opts && opts.leadRules;
+    const picked = kept ? { id: kept, rule: ruleForCampaign(rules, kept, ps, now, company) }
+      : pickCampaign(opts && opts.campaigns, rules, ps, test, now, company);
+    const campaign = picked.id;
+    const rule = picked.rule;
+    // #215: the rule decides how long after the last sighting an ad still counts as live
+    const signals = extractSignals(ps, { now, shortageTerms: (opts && opts.shortageTerms) || [], activeDays: ruleParams(rule).callableDays });
+    const elig = evaluateEligibility(lead, company, allPs, signals, { now, rule, keepTrainingAds: !!existing });
+    // #357: a blocked company stays blocked with its reasons, also with an ambiguous match (no new lead).
+    // That covers DNC, an earlier objection, exclusions and, since #320, only training ads.
+    // Reasons that already send the company to review stay next to the new one (Graphify, PR #378).
+    if (!existing && (byKey.length > 1 || byPhone.length > 1) && elig.status !== 'blocked') { elig.status = 'needs_review'; elig.reasons = ['multiple_existing_leads', ...elig.reasons.filter((x) => x !== 'multiple_existing_leads')]; elig.legal_basis = ''; }
+    // #288: the decision of a human on a lead in review
+    const decided = existing ? applyReviewDecision(elig, existing) : { fields: {} };
+    if (existing) { elig.status = decided.status; elig.reasons = decided.reasons; elig.legal_basis = decided.legal_basis; }
+    const score = scoreLead(signals, ps);
+    const strat = routeStrategy(ps.filter((p) => p.online).map((p) => p.source), signals);
+    const common = {
+      'Firma (Datensatz)': [f.id], 'Firmen-Schlüssel': key, 'Strategie': strat.strategy_id,
+      'Eligibility Status': elig.status, 'Eligibility Gründe': elig.reasons.join('\\n'),
+      'Rechtsgrundlage': elig.legal_basis || null, 'Geprüft am': now,
+      'Regel-Version': 'eligibility ' + elig.version + ' / lead-core ' + LEAD_CORE_VERSION
+        + (rule ? ' / regel ' + (cleanText(rule['Regel']).slice(0, 60) || rule.id) : ''),
+      'Score': score.score,
+    };
+    if (!kept && campaign) common['Kampagne'] = [campaign];
+    if (existing) {
+      // Link the posting the lead was created for (same title), only where no link exists yet.
+      const exTitle = cleanText(existing['Anzeigen-Titel']);
+      const linked = !arr(existing['Anzeige']).length && exTitle ? newest.find((p) => p.title === exTitle) : null;
+      out.update.push(Object.assign({ id: existing.id }, common, decided.fields, linked && linked.id ? { 'Anzeige': [linked.id] } : {}));
+      continue;
+    }
+    if (elig.status === 'blocked') { out.skipped.push({ firma_id: f.id, name: company.name, reasons: elig.reasons }); continue; }
+    const contact = newest.find((p) => p.contact_name) || {};
+    const live = newest.filter((p) => p.online);
+    const titles = [...new Set(live.map((p) => p.title).filter(Boolean))];
+    const top = newest[0] || {};
+    out.create.push(Object.assign({
+      'Firma': company.name, 'Ansprechpartner': contact.contact_name || '', 'Rolle': contact.contact_role || '',
+      'Telefon': phone, 'E-Mail': (newest.find((p) => p.contact_email) || {}).contact_email || null,
+      'Status': 'new', 'Quelle Portal': [...new Set(ps.map((p) => p.source))].join(', '),
+      'Anzeigen-Titel': top.title || '', 'Anzeigen-Datum': toIsoDate(top.published_at) || null,
+      'Anzeige': top.id ? [top.id] : [],
+      'Aktiv am Rekrutieren': signals.some((s) => s.id === 'active_recruiting'),
+      'Offene Rollen': titles.join('\\n'), 'Anzahl Rollen': titles.length,
+      'Wählbar': false, 'Testdaten': test,
+    }, common));
+  }
+  return out;
+}
+// StepSales backfill core (#149, ADR-0023). Pure functions, no I/O. Needs lead-core.js in the
+// same scope (cleanText, normPostalCode). Pasted after lead-core at the top of the Code node
+// "Nachtrag berechnen" and unit-tested from agent/tests/test_anzeigentext_nachtragen.py.
+// Kept out of lead-core.js on purpose: lead-core is embedded in other workflows that are already
+// in n8n; a change there would put them out of sync with the repo.
+
+const BACKFILL_VERSION = '2026-12-06.1';
+const BACKFILL_TEXT_LIMITS = [3000, 6000];
+
+// postings: RawPostings from normalizePosting, each with anzeigen_key.
+// anzeigen, firmen: flat Airtable rows with id (field names as in airtable/schema.json).
+// Fills empty fields only and never overwrites a value. One exception, same rule as the import
+// (groupCompanies): a real website replaces a domain that was derived from an e-mail address.
+// Returns { anzeigen: [{id, ...fields}], firmen: [{id, ...fields}], summary }.
+function buildBackfill(postings, anzeigen, firmen) {
+  const listOf = (v) => (Array.isArray(v) ? v : (v == null || v === '' ? [] : [v]));
+  const linkId = (v) => { const x = listOf(v)[0]; return x && typeof x === 'object' ? String(x.id || '') : String(x || ''); };
+  const optName = (v) => cleanText(v && typeof v === 'object' ? v.name : v);
+  const adByKey = {};
+  for (const a of anzeigen || []) { const k = cleanText(a['Anzeigen-Key']); if (k) adByKey[k] = a; }
+  const firmById = {};
+  for (const f of firmen || []) {
+    if (!f || !f.id) continue;
+    firmById[f.id] = {
+      id: f.id, plz: normPostalCode(f['PLZ']), domain: cleanText(f['Website-Domain']), domain_source: optName(f['Website-Domain Quelle']),
+      street: cleanText(f['Straße']), address: cleanText(f['Firmenadresse (Quelle)']), set: {},
+    };
+  }
+  const perSource = {};
+  const src = (s) => (perSource[s] = perSource[s] || {
+    gelesen: 0, eindeutig: 0, in_airtable: 0, nicht_in_airtable: 0, text_neu: 0, text_schon_da: 0, ohne_text: 0,
+    adresse_neu: 0, strasse_neu: 0, airtable_ohne_treffer: 0,
+  });
+  const seen = {};
+  // One posting per key; a copy with text wins over a copy without.
+  const sorted = (postings || []).filter((p) => p && p.anzeigen_key).slice().sort((a, b) => {
+    const ka = String(a.anzeigen_key); const kb = String(b.anzeigen_key);
+    if (ka !== kb) return ka < kb ? -1 : 1;
+    return (a.posting_text ? 0 : 1) - (b.posting_text ? 0 : 1);
+  });
+  for (const p of postings || []) if (p && p.source) src(p.source).gelesen += 1;
+  const adUpdates = [];
+  const lengths = [];
+  const emailDomainFirms = {};
+  let adsWithoutFirm = 0;
+  for (const p of sorted) {
+    if (seen[p.anzeigen_key]) continue;
+    seen[p.anzeigen_key] = true;
+    const s = src(p.source);
+    s.eindeutig += 1;
+    const a = adByKey[p.anzeigen_key];
+    if (!a) { s.nicht_in_airtable += 1; continue; }
+    s.in_airtable += 1;
+    const fields = {};
+    if (!p.posting_text) s.ohne_text += 1;
+    else if (cleanText(a['Anzeigentext'])) s.text_schon_da += 1;
+    else { fields['Anzeigentext'] = p.posting_text; s.text_neu += 1; lengths.push(p.posting_text.length); }
+    if (p.address_text && !cleanText(a['Adresse (Quelle)'])) { fields['Adresse (Quelle)'] = p.address_text; s.adresse_neu += 1; }
+    if (p.address_street && !cleanText(a['Straße'])) { fields['Straße'] = p.address_street; s.strasse_neu += 1; }
+    if (Object.keys(fields).length) adUpdates.push(Object.assign({ id: a.id }, fields));
+    const f = firmById[linkId(a['Firma'])];
+    if (!f) { adsWithoutFirm += 1; continue; }
+    if (p.company_website_domain && (!f.domain || f.domain_source === 'email')) {
+      f.domain = p.company_website_domain; f.domain_source = 'website';
+      f.set['Website-Domain'] = f.domain; f.set['Website-Domain Quelle'] = 'website';
+    } else if (!f.domain && p.company_email_domain) {
+      f.domain = p.company_email_domain; f.domain_source = 'email';
+      f.set['Website-Domain'] = f.domain; f.set['Website-Domain Quelle'] = 'email';
+    }
+    // Street only together with the postal code it was printed with.
+    if (!f.street && p.address_street && f.plz && f.plz === p.postal_code) { f.street = p.address_street; f.set['Straße'] = f.street; }
+    if (!f.address && p.company_address_text) { f.address = p.company_address_text; f.set['Firmenadresse (Quelle)'] = f.address; }
+  }
+  for (const a of anzeigen || []) {
+    const k = cleanText(a['Anzeigen-Key']);
+    if (k && !seen[k]) src(optName(a['Quelle']) || k.split(':')[0]).airtable_ohne_treffer += 1;
+  }
+  const firmUpdates = [];
+  const firmSummary = { strasse_neu: 0, firmenadresse_neu: 0, domain_website_neu: 0, domain_email_neu: 0, domains_fuer_mehrere_firmen: 0 };
+  for (const f of Object.values(firmById)) {
+    if (!Object.keys(f.set).length) continue;
+    firmUpdates.push(Object.assign({ id: f.id }, f.set));
+    if (f.set['Straße']) firmSummary.strasse_neu += 1;
+    if (f.set['Firmenadresse (Quelle)']) firmSummary.firmenadresse_neu += 1;
+    if (f.set['Website-Domain Quelle'] === 'website') firmSummary.domain_website_neu += 1;
+    if (f.set['Website-Domain Quelle'] === 'email') {
+      firmSummary.domain_email_neu += 1;
+      (emailDomainFirms[f.set['Website-Domain']] = emailDomainFirms[f.set['Website-Domain']] || []).push(f.id);
+    }
+  }
+  firmSummary.domains_fuer_mehrere_firmen = Object.values(emailDomainFirms).filter((l) => l.length > 1).length;
+  lengths.sort((x, y) => x - y);
+  const at = (q) => (lengths.length ? lengths[Math.min(lengths.length - 1, Math.floor(q * lengths.length))] : 0);
+  const textSummary = { anzahl: lengths.length, kleinste: at(0), median: at(0.5), p90: at(0.9), groesste: lengths.length ? lengths[lengths.length - 1] : 0 };
+  for (const lim of BACKFILL_TEXT_LIMITS) textSummary['ueber_' + lim] = lengths.filter((x) => x > lim).length;
+  return {
+    anzeigen: adUpdates,
+    firmen: firmUpdates,
+    summary: {
+      anzeigen_in_airtable: (anzeigen || []).length, firmen_in_airtable: (firmen || []).length,
+      anzeigen_zu_aendern: adUpdates.length, firmen_zu_aendern: firmUpdates.length,
+      anzeigen_ohne_firma: adsWithoutFirm, je_quelle: perSource, textlaenge: textSummary, firmen: firmSummary,
+    },
+  };
+}
+`;
+
+const start = trigger({
+  type: 'n8n-nodes-base.manualTrigger',
+  version: 1,
+  config: { name: 'Lauf starten', parameters: {} },
+  output: [{ json: {} }]
+});
+
+const settings = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Einstellungen',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `// Schalter: true = nur zählen, nichts schreiben. Für den Schreiblauf in n8n auf false stellen
+// (eigene Freigabe des Owners). Im Repo bleibt der Wert true.
+const NUR_ZAEHLEN = true;
+// Zeitraum der Apify-Läufe (Starttag in UTC, beide Tage eingeschlossen).
+const VON = '2026-12-01';
+const BIS = '2026-12-04';
+// Muss gleich dem Wert „limit“ im Node „Einträge lesen“ sein (ein Test prüft das).
+const EINTRAEGE_LIMIT = 1000;
+const QUELLEN = [
+  { source: 'stellenanzeigen', actor: 'santamaria-automations~stellenanzeigen-de-scraper', act_id: 'Dfb75WHoMMYf9f1hW' },
+  { source: 'stepstone', actor: 'valig~stepstone-jobs-scraper', act_id: 'gj3aMAOzl6dC6bpzP' },
+];
+return QUELLEN.map((q) => ({ json: Object.assign({ nur_zaehlen: NUR_ZAEHLEN, von: VON, bis: BIS, eintraege_limit: EINTRAEGE_LIMIT }, q) }));`
+    }
+  },
+  output: [{ json: { nur_zaehlen: true, von: '2026-12-01', bis: '2026-12-04', eintraege_limit: 1000, source: 'stepstone', actor: 'valig~stepstone-jobs-scraper', act_id: 'gj3aMAOzl6dC6bpzP' } }]
+});
+
+const readRuns = node({
+  type: '@apify/n8n-nodes-apify.apify',
+  version: 2,
+  config: {
+    name: 'Läufe lesen',
+    parameters: {
+      resource: 'Actor runs',
+      operation: 'Get runs',
+      userActorId: { __rl: true, mode: 'id', value: expr('{{ $json.actor }}') },
+      offset: 0,
+      limit: 200,
+      desc: true,
+      authentication: 'apifyApi'
+    },
+    credentials: APIFY
+  },
+  output: [{ json: { id: 'RUNTEST0000000001', actId: 'gj3aMAOzl6dC6bpzP', status: 'SUCCEEDED', startedAt: '2026-12-04T09:00:00.000Z', defaultDatasetId: 'DATASETTEST000001' } }]
+});
+
+const pick = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Datensätze wählen',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const cfg = $('Einstellungen').first().json;
+const known = Object.create(null);
+$('Einstellungen').all().forEach((i) => { known[i.json.act_id] = i.json.source; });
+// The Apify node may return one item per run or one item with the list; accept both.
+const runs = [];
+const take = (r) => { if (r && r.defaultDatasetId && r.startedAt) runs.push(r); };
+$('Läufe lesen').all().forEach((item) => {
+  const j = item.json || {};
+  if (Array.isArray(j.items)) j.items.forEach(take);
+  else if (j.data && Array.isArray(j.data.items)) j.data.items.forEach(take);
+  else take(j);
+});
+const seen = new Set();
+const out = [];
+runs.forEach((r) => {
+  const day = String(r.startedAt).slice(0, 10);
+  if (day < cfg.von || day > cfg.bis) return;
+  if (!known[r.actId] || seen.has(r.defaultDatasetId)) return;
+  seen.add(r.defaultDatasetId);
+  out.push({ json: { dataset_id: r.defaultDatasetId, source: known[r.actId], run_status: r.status || '', started_at: r.startedAt } });
+});
+// Fail closed: without stored results there is nothing to fill.
+if (!out.length) throw new Error('Keine Apify-Läufe im Zeitraum ' + cfg.von + ' bis ' + cfg.bis + ' gefunden');
+return out;`
+    }
+  },
+  output: [{ json: { dataset_id: 'DATASETTEST000001', source: 'stepstone', run_status: 'SUCCEEDED', started_at: '2026-12-04T09:00:00.000Z' } }]
+});
+
+const readItems = node({
+  type: '@apify/n8n-nodes-apify.apify',
+  version: 2,
+  config: {
+    name: 'Einträge lesen',
+    alwaysOutputData: true,
+    parameters: {
+      resource: 'Datasets',
+      operation: 'Get items',
+      datasetId: expr('{{ $json.dataset_id }}'),
+      offset: 0,
+      limit: 1000,
+      options: {},
+      authentication: 'apifyApi'
+    },
+    credentials: APIFY
+  },
+  output: [{ json: { id: 123, title: 'TEST Controller (m/w/d)', url: 'https://www.stepstone.de/TEST', company: { name: 'TEST Muster GmbH' }, textSections: [{ content: '<p>TEST</p>' }] } }]
+});
+
+const readAnzeigen = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Stellenanzeigen lesen',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_ANZEIGEN, returnAll: true, options: { fields: ['Anzeigen-Key', 'Quelle', 'PLZ', 'Firma', 'Anzeigentext', 'Adresse (Quelle)', 'Straße'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recADTEST0000001', 'Anzeigen-Key': 'stepstone:123' } }]
+});
+
+const readFirmen = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Firmen lesen',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_FIRMEN, returnAll: true, options: { fields: ['PLZ', 'Website-Domain', 'Website-Domain Quelle', 'Straße', 'Firmenadresse (Quelle)'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recCOMPTEST00001', PLZ: '50667' } }]
+});
+
+const build = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Nachtrag berechnen',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const cfg = $('Einstellungen').first().json;
+const flat = (j) => Object.assign({ id: j.id }, j.fields || j);
+const rows = (name) => $(name).all().map((i) => flat(i.json)).filter((r) => r.id);
+const nowIso = DateTime.now().toISO();
+// The source is read from the shape of the item, not from the order of the items.
+const sourceOf = (o) => {
+  if (Array.isArray(o.textSections) || o.harmonisedId !== undefined) return 'stepstone';
+  if (o.description_full !== undefined || o.description_md !== undefined || o.job_url !== undefined) return 'stellenanzeigen';
+  return '';
+};
+const eintraege = $('Einträge lesen').all();
+// Fail closed: "Einträge lesen" reads one page per dataset. A full page means entries may be missing,
+// so stop instead of filling only a part. Counted per dataset when n8n tells which dataset an item
+// came from, otherwise over all items.
+const LIMIT = Number(cfg.eintraege_limit) > 0 ? Number(cfg.eintraege_limit) : 1000;
+const jeDatensatz = Object.create(null);
+let zugeordnet = true;
+eintraege.forEach((item) => {
+  const pi = Array.isArray(item.pairedItem) ? item.pairedItem[0] : item.pairedItem;
+  const idx = pi && typeof pi === 'object' ? pi.item : pi;
+  if (typeof idx !== 'number') { zugeordnet = false; return; }
+  jeDatensatz[idx] = (jeDatensatz[idx] || 0) + 1;
+});
+const voll = zugeordnet ? Object.values(jeDatensatz).some((n) => n >= LIMIT) : eintraege.length >= LIMIT;
+if (voll) throw new Error('Einträge lesen: ' + LIMIT + ' oder mehr Einträge gelesen. Es können Einträge fehlen. Abbruch, nichts geschrieben.');
+const postings = [];
+let ohneId = 0;
+let unklar = 0;
+eintraege.forEach((item) => {
+  const o = item.json || {};
+  if (!Object.keys(o).length) return;
+  if (o.id === undefined || o.id === null || o.id === '') { ohneId += 1; return; }
+  const source = sourceOf(o);
+  if (!source) { unklar += 1; return; }
+  const res = normalizePosting(mapApifyItem(source, o), { source: source, fetched_at: nowIso, provider_run_id: 'nachtrag' });
+  if (!res.posting.source_posting_id) { ohneId += 1; return; }
+  res.posting.anzeigen_key = res.posting.source + ':' + res.posting.source_posting_id;
+  postings.push(res.posting);
+});
+const res = buildBackfill(postings, rows('Stellenanzeigen lesen'), rows('Firmen lesen'));
+const summary = Object.assign({
+  _op: 'summary',
+  nur_zaehlen: cfg.nur_zaehlen !== false,
+  zeitraum: cfg.von + ' bis ' + cfg.bis,
+  datensaetze: $('Datensätze wählen').all().length,
+  eintraege_gelesen: eintraege.length,
+  eintraege_ohne_id: ohneId,
+  eintraege_quelle_unklar: unklar,
+  lead_core: LEAD_CORE_VERSION,
+  backfill: BACKFILL_VERSION,
+}, res.summary);
+const out = [{ json: summary }];
+// Fail closed: only an explicit false writes.
+if (cfg.nur_zaehlen !== false) return out;
+res.anzeigen.forEach((r) => out.push({ json: Object.assign({ _op: 'anzeige' }, r) }));
+res.firmen.forEach((r) => out.push({ json: Object.assign({ _op: 'firma' }, r) }));
+return out;`
+    }
+  },
+  output: [{ json: { _op: 'summary', nur_zaehlen: true, anzeigen_zu_aendern: 0, firmen_zu_aendern: 0 } }]
+});
+
+const isAd = node({
+  type: 'n8n-nodes-base.filter',
+  version: 2.2,
+  config: { name: 'Nur Anzeigen', parameters: OP_IS_AD },
+  output: [{ json: {} }]
+});
+
+const isFirm = node({
+  type: 'n8n-nodes-base.filter',
+  version: 2.2,
+  config: { name: 'Nur Firmen', parameters: OP_IS_FIRM },
+  output: [{ json: {} }]
+});
+
+const isSummary = node({
+  type: 'n8n-nodes-base.filter',
+  version: 2.2,
+  config: { name: 'Nur Zusammenfassung', parameters: OP_IS_SUMMARY },
+  output: [{ json: {} }]
+});
+
+const stripAd = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Anzeige vorbereiten', parameters: { mode: 'runOnceForAllItems', jsCode: STRIP_OP } },
+  output: [{ json: {} }]
+});
+
+const stripFirm = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Firma vorbereiten', parameters: { mode: 'runOnceForAllItems', jsCode: STRIP_OP } },
+  output: [{ json: {} }]
+});
+
+const result = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Ergebnis', parameters: { mode: 'runOnceForAllItems', jsCode: STRIP_OP } },
+  output: [{ json: { nur_zaehlen: true } }]
+});
+
+const updateAd = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Anzeige aktualisieren',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_ANZEIGEN, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recADTEST0000001' } }]
+});
+
+const updateFirm = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Firma aktualisieren',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_FIRMEN, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recCOMPTEST00001' } }]
+});
+
+const note = sticky('## StepSales – Anzeigentext nachtragen (einmalig)\nNur manuell, einmalig (#149, ADR-0023). Liest die gespeicherten Apify-Ergebnisse der Lead-Läufe (kein neuer Actor-Lauf)\nund füllt leere Felder: Stellenanzeigen (Anzeigentext, Adresse (Quelle), Straße) und Firmen (Straße, Firmenadresse (Quelle), Website-Domain).\nSchalter NUR_ZAEHLEN im Node „Einstellungen“: true = nur zählen, nichts schreiben (Standard). Ergebnis steht im Node „Ergebnis“.\nÜberschreibt nie ein gefülltes Feld. Legt nichts an, ändert keine Leads, wählt nicht.\nQuelle: templates/anzeigentext-nachtragen.template.ts → scripts/gen_lead_quellen.py', { color: 4, width: 1056, height: 256 });
+
+export default workflow('stepsales-anzeigentext-nachtragen', 'StepSales – Anzeigentext nachtragen (einmalig)')
+  .add(start)
+  .to(settings)
+  .to(readRuns)
+  .to(pick)
+  .to(readItems)
+  .to(readAnzeigen)
+  .to(readFirmen)
+  .to(build)
+  .to(isAd)
+  .to(stripAd)
+  .to(updateAd)
+  .add(build)
+  .to(isFirm)
+  .to(stripFirm)
+  .to(updateFirm)
+  .add(build)
+  .to(isSummary)
+  .to(result)
+  .add(note);

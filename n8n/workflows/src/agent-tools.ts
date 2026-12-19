@@ -1,0 +1,1398 @@
+import { workflow, node, trigger, switchCase, ifElse, newCredential, expr, sticky } from '@n8n/workflow-sdk';
+
+const BASE = { __rl: true, mode: 'id', value: 'appLXW1HK6fe213yO', cachedResultName: 'StepSales' };
+const T_CONFIG = { __rl: true, mode: 'id', value: 'tblF7wK3OESuyDoFJ', cachedResultName: 'Config' };
+const T_LEADS = { __rl: true, mode: 'id', value: 'tblaT64e3mBSfULhx', cachedResultName: 'Leads' };
+const T_PAKETE = { __rl: true, mode: 'id', value: 'tblKplkdKcvxC3Lvy', cachedResultName: 'Pakete' };
+const T_KANAELE = { __rl: true, mode: 'id', value: 'tblRCiOn7gjjChedo', cachedResultName: 'Kanäle' };
+const T_AKTIONEN = { __rl: true, mode: 'id', value: 'tbltwhCG15ttfQ8aY', cachedResultName: 'Aktionen' };
+const T_ANRUFE = { __rl: true, mode: 'id', value: 'tblOX9jhoT5mr49jh', cachedResultName: 'Anrufe' };
+const T_ANGEBOTE = { __rl: true, mode: 'id', value: 'tblysTSwcnTCjcd9p', cachedResultName: 'Angebote' };
+const T_TERMINE = { __rl: true, mode: 'id', value: 'tbl4lisj3qqeg8fwV', cachedResultName: 'Termine' };
+const MAIL_WF = { __rl: true, mode: 'id', value: '9uPWJkD0fqWwTC2R', cachedResultName: 'StepSales – Mail senden' };
+const ZAHLUNG_WF = { __rl: true, mode: 'id', value: 'w3giwJuK4l2xNV4D', cachedResultName: 'StepSales – Zahlung' };
+const DISPATCH_WF = { __rl: true, mode: 'id', value: '24V2NkLhWgBrSgWW', cachedResultName: 'StepSales – Dispatcher' };
+const AT = { airtableTokenApi: newCredential('StepSales Airtable') };
+const ID_MATCH = { mappingMode: 'autoMapInputData', value: {}, matchingColumns: ['id'], schema: [{ id: 'id', displayName: 'id', required: false, defaultMatch: true, display: true, type: 'string', readOnly: true, removed: false }] };
+const AUTO = { mappingMode: 'autoMapInputData', value: {} };
+const COND = { caseSensitive: true, leftValue: '', typeValidation: 'strict' };
+
+const PRE = `const flat = (j) => Object.assign({ id: j.id }, j.fields || j);
+const rows = (name) => $(name).all().map((i) => flat(i.json)).filter((r) => r.id);
+const req = $('Validate request').first().json;
+const a = req.args || {};
+const cfg = {};
+$('Load config').all().forEach((i) => { const r = flat(i.json); if (r['Schlüssel']) cfg[r['Schlüssel']] = String(r['Wert'] == null ? '' : r['Wert']).trim(); });
+const RANK = ['new', 'reached', 'qualified', 'proposal_pending', 'second_call_scheduled', 'negotiating', 'verbally_closed', 'payment_pending', 'paid', 'onboarding_pending', 'fulfilled'];
+const LOCKED = ['paid', 'onboarding_pending', 'fulfilled'];
+const TERMINAL = ['closed_lost', 'no_fit', 'dnc'];
+const raise = (cur, target) => {
+  if (!target || LOCKED.includes(cur)) return null;
+  if (TERMINAL.includes(target)) return cur === target ? null : target;
+  if (TERMINAL.includes(cur)) return null;
+  return RANK.indexOf(target) > RANK.indexOf(cur || 'new') ? target : null;
+};
+const ok = (data) => ({ ok: true, data: data });
+const fail = (code, message) => ({ ok: false, error: { code: code, message: message } });
+const tz = cfg.timezone || 'Europe/Berlin';
+// #522 (M14): Rabatt-Deckel als Zahl zwischen 0 und 100. „10,5“ und „10 %“ werden gelesen; alles andere (leer bleibt
+// beim Standard 10), auch Werte über 100, gilt als 0, also kein Rabatt (fail-closed). Vorher machte NaN jeden Rabatt möglich.
+const capPct = (v) => {
+  const n = typeof v === 'number' ? v : Number(String(v == null ? '' : v).replace(',', '.').replace('%', '').trim());
+  // Über 100 (z. B. „10“ statt 0,1 in Pakete.Max Rabatt = 1000 %) oder unter 0: Tippfehler, kein Rabatt.
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? n : 0;
+};
+const defaultCap = () => capPct(cfg.default_max_rabatt_prozent === undefined || cfg.default_max_rabatt_prozent === '' ? 10 : cfg.default_max_rabatt_prozent);
+// Abrunden auf 0,1 %: der Deckel wird nie größer als eingetragen (0,1236 → 12,3 %).
+const pkgCap = (pkg) => (pkg['Max Rabatt'] == null || String(pkg['Max Rabatt']).trim() === '' ? defaultCap() : capPct(Math.floor(Math.round(Number(pkg['Max Rabatt']) * 100000) / 100) / 10));
+// #213: Aktion am Tag des Anrufs (Config.timezone; der letzte Tag zählt ganz). Nur Aktionen der Kampagne des Leads,
+// Aktiv, im Zeitraum, Prozent > 0 und <= Deckel (sonst verworfen). Speziellste gewinnt: angebot, kanal, kanal_art,
+// portal, kampagne; dann kleinste Priorität, dann Name. ctx: { campaign, portal, pkg, channels: [{ id, art }] }.
+const AKT_LEVELS = ['angebot', 'kanal', 'kanal_art', 'portal', 'kampagne'];
+const pickAktion = (list, ctx, cap) => {
+  const today = DateTime.now().setZone(tz).toISODate();
+  const day = (v) => String(v || '').slice(0, 10);
+  const txt = (v) => String(v == null ? '' : v).trim();
+  const links = (v) => [].concat(v || []);
+  const chans = ctx.channels || [];
+  const portals = String(ctx.portal || '').toLowerCase().split(/[,;/]/).map((x) => x.trim()).filter(Boolean);
+  const fits = (x) => {
+    const lvl = x['Gilt für'] || 'kampagne';
+    if (lvl === 'angebot') return !!ctx.pkg && links(x['Pakete']).includes(ctx.pkg);
+    if (lvl === 'kanal') return chans.length > 0 && chans.every((c) => links(x['Kanäle']).includes(c.id));
+    if (lvl === 'kanal_art') return chans.length > 0 && !!x['Kanal-Art'] && chans.every((c) => c.art === x['Kanal-Art']);
+    if (lvl === 'portal') return !!txt(x['Portal']) && portals.includes(txt(x['Portal']).toLowerCase());
+    return lvl === 'kampagne';
+  };
+  const pct = (x) => Number(x['Prozent']);
+  const hits = (list || []).filter((x) => x['Aktiv'] === true && !!ctx.campaign && links(x['Kampagne']).includes(ctx.campaign)
+    && (!day(x['Gültig von']) || day(x['Gültig von']) <= today) && (!day(x['Gültig bis']) || day(x['Gültig bis']) >= today)
+    && Number.isFinite(pct(x)) && pct(x) > 0 && pct(x) <= cap
+    && ['verhandlungsrabatt_bis', 'fester_aktionsrabatt'].includes(x['Art']) && !!txt(x['Aktion']) && fits(x))
+    .sort((x, y) => AKT_LEVELS.indexOf(x['Gilt für'] || 'kampagne') - AKT_LEVELS.indexOf(y['Gilt für'] || 'kampagne')
+      || (typeof x['Priorität'] === 'number' ? x['Priorität'] : 999) - (typeof y['Priorität'] === 'number' ? y['Priorität'] : 999)
+      || txt(x['Aktion']).localeCompare(txt(y['Aktion'])));
+  if (!hits.length) return null;
+  const h = hits[0];
+  return { id: h.id, name: txt(h['Aktion']).slice(0, 80), prozent: pct(h), fest: h['Art'] === 'fester_aktionsrabatt', gueltig_bis: day(h['Gültig bis']) || null };
+};
+// #460 (Entscheidung Denis, 2026-12-16): Der Preis eines Kanals steht fest in Airtable, n8n rechnet nichts.
+// Verkauft wird zu Kanäle.Verkaufspreis netto, nie darunter (kein Rabatt, keine Aktion auf Kanal-Angebote).
+// Anbietbar nur mit Einkauf > 0, Marktpreis (Listenpreis SC) > 0 und Verkaufspreis >= Einkauf; sonst null (fail-closed).
+// Einkauf und Marktpreis verlassen n8n nie.
+const kanalPreis = (r) => {
+  const ek = Number(r['Einkauf netto']);
+  const mp = Number(r['Listenpreis SC']);
+  const vk = Number(r['Verkaufspreis netto']);
+  if (!Number.isFinite(ek) || ek <= 0 || !Number.isFinite(mp) || mp <= 0 || !Number.isFinite(vk) || vk <= 0 || vk < ek) return null;
+  return Math.round(vk * 100) / 100;
+};
+`;
+
+const webhookTrigger = trigger({
+  type: 'n8n-nodes-base.webhook',
+  version: 2.2,
+  config: {
+    name: 'Tool call',
+    parameters: {
+      httpMethod: 'POST',
+      path: 'stepsales-tools',
+      authentication: 'headerAuth',
+      responseMode: 'responseNode',
+      options: {}
+    },
+    credentials: { httpHeaderAuth: newCredential('StepSales Tools Secret') }
+  },
+  output: [{ json: { headers: { 'idempotency-key': 'call-TEST-0001:get_packages:1' }, body: { tool: 'get_packages', call_id: 'call-TEST-0001', lead_id: 'recTESTLEAD000001', agent: 'stepsales-gemini', seq: 1, args: {} } } }]
+});
+
+const validate = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Validate request',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const j = $input.first().json;
+const b = j.body || {};
+const h = j.headers || {};
+const TOOLS = ['get_packages', 'qualify_lead', 'create_offer', 'send_followup', 'schedule_second_call', 'send_payment_link', 'log_call_outcome', 'kanaele_empfehlen', 'save_billing_address'];
+const bad = (m) => [{ json: { valid: false, response: { ok: false, error: { code: 'bad_request', message: m } } } }];
+if (!TOOLS.includes(b.tool)) return bad('unbekanntes tool');
+if (!/^rec[A-Za-z0-9]{14}$/.test(String(b.lead_id || ''))) return bad('lead_id ungültig');
+if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(b.call_id || ''))) return bad('call_id ungültig');
+if (!['stepsales-gptlive', 'stepsales-gemini', 'stepsales-inbound'].includes(b.agent)) return bad('agent ungültig');
+if (!Number.isInteger(b.seq) || b.seq < 1) return bad('seq ungültig');
+const key = String(h['idempotency-key'] || '');
+if (key !== b.call_id + ':' + b.tool + ':' + b.seq) return bad('Idempotency-Key passt nicht');
+if (!b.args || typeof b.args !== 'object' || Array.isArray(b.args)) return bad('args muss ein Objekt sein');
+return [{ json: { valid: true, tool: b.tool, call_id: b.call_id, lead_id: b.lead_id, agent: b.agent, seq: b.seq, key: key, args: b.args } }];`
+    }
+  },
+  output: [{ json: { valid: true, tool: 'get_packages', call_id: 'call-TEST-0001', lead_id: 'recTESTLEAD000001', agent: 'stepsales-gemini', seq: 1, key: 'call-TEST-0001:get_packages:1', args: {} } }]
+});
+
+const isValid = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Request valid?',
+    parameters: {
+      conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json.valid }}'), operator: { type: 'boolean', operation: 'true', singleValue: true } }], combinator: 'and' }
+    }
+  }
+});
+
+const respondBad = node({
+  type: 'n8n-nodes-base.respondToWebhook',
+  version: 1.5,
+  config: {
+    name: 'Respond 400',
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: 400 } }
+  }
+});
+
+const loadConfig = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Load config',
+    executeOnce: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_CONFIG, returnAll: true, options: { fields: ['Schlüssel', 'Wert'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recCONFIG00000001', 'Schlüssel': 'default_max_rabatt_prozent', 'Wert': '10' } }]
+});
+
+const getLead = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Get lead',
+    executeOnce: true,
+    parameters: { resource: 'record', operation: 'get', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, id: expr("{{ $('Validate request').first().json.lead_id }}") },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001', Firma: 'TEST Musterbau GmbH', Ansprechpartner: 'Anna Test', Status: 'new', 'E-Mail': 'anna@example.com', Telefon: '+4930123456789', Testdaten: true, Versuche: 1 } }]
+});
+
+const findCall = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Find call',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_ANRUFE, returnAll: false, limit: 1, filterByFormula: expr("{Call-ID}='{{ $('Validate request').first().json.call_id }}'") },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recCALL0000000001', 'Call-ID': 'call-TEST-0001', Lead: ['recTESTLEAD000001'], Start: '2026-11-25T09:00:00.000Z' } }]
+});
+
+const routeTool = switchCase({
+  version: 3.5,
+  config: {
+    name: 'Route by tool',
+    parameters: {
+      mode: 'rules',
+      rules: {
+        values: [
+          { renameOutput: true, outputKey: 'get_packages', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'get_packages' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'qualify_lead', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'qualify_lead' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'create_offer', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'create_offer' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'send_followup', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'send_followup' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'schedule_second_call', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'schedule_second_call' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'send_payment_link', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'send_payment_link' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'log_call_outcome', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'log_call_outcome' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'kanaele_empfehlen', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'kanaele_empfehlen' }], combinator: 'and' } },
+          { renameOutput: true, outputKey: 'save_billing_address', conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Validate request').first().json.tool }}"), operator: { type: 'string', operation: 'equals' }, rightValue: 'save_billing_address' }], combinator: 'and' } }
+        ]
+      }
+    }
+  }
+});
+
+const respond = node({
+  type: 'n8n-nodes-base.respondToWebhook',
+  version: 1.5,
+  config: {
+    name: 'Respond',
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json }}'), options: { responseCode: 200 } }
+  }
+});
+
+const listPackages = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'List active packages',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_PAKETE, returnAll: true, filterByFormula: '{Aktiv}', sort: { property: [{ field: 'Reihenfolge', direction: 'asc' }] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recPAKET000000001', 'Paket-ID': 'MULTI_M', Name: 'Paket M', 'Listenpreis netto': 1490, 'Max Rabatt': 0.1, Aktiv: true, Platzhalter: true } }]
+});
+
+const packagesResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Packages result',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const packages = rows('List active packages').map((r) => ({
+  package_id: r['Paket-ID'],
+  name: r['Name'],
+  leistungen: r['Leistungen'] || '',
+  portale: r['Portale'] || '',
+  laufzeit_tage: r['Laufzeit Tage'] == null ? null : r['Laufzeit Tage'],
+  listenpreis_eur_netto: r['Listenpreis netto'],
+  max_rabatt_prozent: pkgCap(r),
+  empfehlen_wenn: r['Empfehlen wenn'] || '',
+  platzhalter: r['Platzhalter'] === true,
+}));
+if (!packages.length) return [{ json: fail('no_packages', 'Keine aktiven Pakete') }];
+return [{ json: ok({ packages: packages }) }];`
+    }
+  },
+  output: [{ json: { ok: true, data: { packages: [] } } }]
+});
+
+const qualifyPrepare = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Qualify: compute',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const u = { id: lead.id };
+const has = (k) => a[k] !== undefined && a[k] !== null && a[k] !== '';
+const LV = ['high', 'medium', 'low'];
+if (has('active_hiring')) u['Aktiv am Rekrutieren'] = a.active_hiring === true;
+if (Array.isArray(a.roles_hiring_for) && a.roles_hiring_for.length) u['Offene Rollen'] = a.roles_hiring_for.map(String).join('\\n');
+if (Number.isInteger(a.number_of_roles) && a.number_of_roles >= 0) u['Anzahl Rollen'] = a.number_of_roles;
+if (LV.includes(a.urgency)) u['Dringlichkeit'] = a.urgency;
+if (has('timeline')) u['Zeitrahmen'] = String(a.timeline).slice(0, 200);
+if (['open', 'approved', 'unclear', 'no_budget'].includes(a.budget_signal)) u['Budget-Signal'] = a.budget_signal;
+if (LV.includes(a.interest_level)) u['Interesse'] = a.interest_level;
+if (['decision_maker', 'influencer', 'unknown'].includes(a.decision_role)) u['Entscheider'] = a.decision_role;
+if (has('contact_name')) u['Ansprechpartner'] = String(a.contact_name).slice(0, 120);
+if (has('contact_role')) u['Rolle'] = String(a.contact_role).slice(0, 120);
+const m = Object.assign({}, lead, u);
+let score = 0;
+if (m['Aktiv am Rekrutieren'] === true) score += 20;
+score += ({ high: 25, medium: 15, low: 5 })[m['Dringlichkeit']] || 0;
+score += ({ high: 25, medium: 15, low: 5 })[m['Interesse']] || 0;
+if (m['E-Mail']) score += 10;
+if (m['Telefon']) score += 5;
+const roleCount = Math.max(String(m['Offene Rollen'] || '').split('\\n').filter((x) => x.trim()).length, Number(m['Anzahl Rollen']) || 0);
+score += Math.min(15, 5 * roleCount);
+if (['open', 'approved'].includes(m['Budget-Signal'])) score += 10;
+const tl = String(m['Zeitrahmen'] || '').toLowerCase();
+if (['sofort', 'immediate', '1 week', '2 week', 'woche', 'asap'].some((t) => tl.includes(t))) score += 10;
+else if (['month', 'monat', '30'].some((t) => tl.includes(t))) score += 5;
+score = Math.max(0, Math.min(100, score));
+u['Score'] = score;
+const fromScore = score >= 70 ? 'qualified' : 'reached';
+const next = raise(lead['Status'], fromScore);
+if (next) u['Status'] = next;
+const ignored = has('current_channels') ? ['current_channels'] : [];
+return [{ json: Object.assign(u, { _response: ok({ lead_id: lead.id, score: score, status: next || lead['Status'] || 'new', ignored: ignored }) }) }];`
+    }
+  },
+  output: [{ json: { id: 'recTESTLEAD000001', Score: 55, Status: 'reached', _response: { ok: true, data: { lead_id: 'recTESTLEAD000001', score: 55, status: 'reached' } } } }]
+});
+
+const qualifyUpdate = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Qualify: update lead',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, columns: ID_MATCH, options: { typecast: true, ignoreFields: '_response' } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const qualifyResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Qualify result', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Qualify: compute').first().json._response }];` } },
+  output: [{ json: { ok: true, data: { lead_id: 'recTESTLEAD000001', score: 55, status: 'reached' } } }]
+});
+
+const offerFindExisting = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: find existing',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_ANGEBOTE, returnAll: false, limit: 1, filterByFormula: expr("{Angebot-ID}='{{ $('Validate request').first().json.key }}'") },
+    credentials: AT
+  },
+  output: [{ json: {} }]
+});
+
+const offerFindPackage = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: find package',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_PAKETE, returnAll: false, limit: 1, filterByFormula: expr("AND({Paket-ID}='{{ String($('Validate request').first().json.args.package_id || '').replace(/[^A-Za-z0-9_-]/g, '') }}', {Aktiv})") },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recPAKET000000001', 'Paket-ID': 'MULTI_M', Name: 'Paket M', 'Listenpreis netto': 1490, 'Max Rabatt': 0.1, Aktiv: true } }]
+});
+
+// #136 Schritt 5: Kanäle für ein Angebot aus Kanal-Positionen (create_offer mit kanal_ids). Nur aktive; Einkauf bleibt in n8n.
+// #460: Preis je Kanal = Verkaufspreis netto aus Airtable (kanalPreis), kein Rabatt.
+const offerFindChannels = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: find channels',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_KANAELE, returnAll: true, filterByFormula: '{Aktiv}', options: { fields: ['Kanal', 'Art', 'Laufzeit Tage', 'Einkauf netto', 'Listenpreis SC', 'Verkaufspreis netto'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recKANAL000000001', Kanal: 'StepStone (30 Tage)', 'Laufzeit Tage': 30, 'Einkauf netto': 700, 'Listenpreis SC': 1200, 'Verkaufspreis netto': 990 } }]
+});
+
+const offerFindActions = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: find actions',
+    executeOnce: true,
+    alwaysOutputData: true,
+    notes: 'Aktionen (#213). Zeitraum, Kampagne und Ebene prüft der Code-Node danach.',
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_AKTIONEN, returnAll: true, filterByFormula: '{Aktiv}', options: { fields: ['Aktion', 'Kampagne', 'Aktiv', 'Prozent', 'Art', 'Gültig von', 'Gültig bis', 'Gilt für', 'Portal', 'Kanal-Art', 'Kanäle', 'Pakete', 'Priorität'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recAKTTEST000001', Aktion: 'TEST Aktion', Kampagne: ['recKAMPTEST00001'], Aktiv: true, Prozent: 5, Art: 'verhandlungsrabatt_bis', 'Gilt für': 'kampagne' } }]
+});
+
+const offerDecide = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Offer: calculate',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const call = rows('Find call')[0];
+const existing = rows('Offer: find existing')[0];
+const pkg = rows('Offer: find package')[0];
+const reject = (c, m) => [{ json: { _action: 'reject', _response: fail(c, m) } }];
+const parsePos = (t) => { try { const v = JSON.parse(t || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+if (existing) {
+  const d = Math.round((existing['Rabatt'] || 0) * 1000) / 10;
+  const pos = parsePos(existing['Positionen']);
+  const name = pos.length ? pos.map((p) => p.name).join(' + ') : (pkg ? pkg['Name'] : '');
+  return [{ json: { _action: 'done', _response: ok({ offer_id: existing['Angebot-ID'], package_name: name, positionen: pos.length ? pos : undefined, list_price: existing['Listenpreis'], discount_percent: d, final_price: existing['Endpreis'], valid_until: existing['Gültig bis'], duplicate: true }) } }];
+}
+if (call && Array.isArray(call['Lead']) && call['Lead'].length && call['Lead'][0] !== lead.id) return reject('call_lead_mismatch', 'Anruf gehört zu einem anderen Lead');
+if (lead['DNC'] === true) return reject('lead_dnc', 'Lead steht auf DNC');
+// Zwei Wege bis Go-Live (#136 Schritt 5): Paket (package_id) oder Kanal-Positionen (kanal_ids), nie beides.
+if (a.kanal_ids != null && !Array.isArray(a.kanal_ids)) return reject('kanal_ids_invalid', 'kanal_ids muss eine Liste sein');
+const ids = Array.isArray(a.kanal_ids) ? a.kanal_ids.map((x) => String(x || '').trim()).filter(Boolean) : null;
+const hasPkg = String(a.package_id || '').trim() !== '';
+if (ids && ids.length && hasPkg) return reject('offer_args_conflict', 'Entweder package_id oder kanal_ids, nicht beides');
+let list, max, name, positionen = null;
+const arts = {};
+if (ids && ids.length) {
+  if (ids.length > 3 || new Set(ids).size !== ids.length) return reject('kanal_ids_invalid', 'Ein bis drei verschiedene kanal_ids aus kanaele_empfehlen');
+  const active = rows('Offer: find channels');
+  positionen = [];
+  for (const id of ids) {
+    const r = active.find((c) => c.id === id);
+    const preis = r ? kanalPreis(r) : null;
+    if (!r || preis === null) return reject('kanal_not_found', 'Kanal nicht gefunden, nicht aktiv oder ohne gültigen Verkaufspreis: ' + id.slice(0, 40));
+    // gleicher Preis wie kanaele_empfehlen: Verkaufspreis netto aus Airtable (#460)
+    arts[r.id] = r['Art'] || null;
+    positionen.push({ kanal_id: r.id, name: String(r['Kanal'] || '').trim(), laufzeit_tage: r['Laufzeit Tage'] == null ? null : Number(r['Laufzeit Tage']), preis_netto: preis });
+  }
+  list = Math.round(positionen.reduce((s, p) => s + p.preis_netto * 100, 0)) / 100;
+  // #460: nie unter dem Verkaufspreis. Deckel 0 → keine Aktion passt (pickAktion verlangt Prozent > 0 und <= Deckel).
+  max = 0;
+  name = positionen.map((p) => p.name).join(' + ');
+} else {
+  if (!pkg) return reject('package_not_found', 'Paket nicht gefunden oder nicht aktiv');
+  list = Number(pkg['Listenpreis netto']);
+  if (!(list > 0)) return reject('price_missing', 'Paket hat keinen Listenpreis');
+  max = pkgCap(pkg);
+  name = pkg['Name'];
+}
+const campaign = [].concat(lead['Kampagne'] || [])[0] || '';
+const akt = pickAktion(rows('Offer: find actions'), { campaign: campaign, portal: lead['Quelle Portal'], pkg: positionen ? null : pkg.id, channels: positionen ? positionen.map((p) => ({ id: p.kanal_id, art: arts[p.kanal_id] })) : [] }, max);
+// fester Aktionsrabatt gilt immer; „verhandlungsrabatt_bis“ ersetzt den Höchstwert (nie über dem Deckel).
+if (akt && !akt.fest) max = akt.prozent;
+let d = a.discount_percent == null ? 0 : Number(a.discount_percent);
+if (!Number.isFinite(d) || d < 0) return reject('discount_invalid', 'Rabatt ungültig');
+if (positionen && d > 0) return reject('discount_not_allowed', 'Kanal-Angebote gibt es nur zum Verkaufspreis, ohne Rabatt');
+if (akt && akt.fest) d = akt.prozent;
+if (!(d <= Math.min(max, 100))) return reject('discount_too_high', 'Rabatt über ' + max + ' % ist nicht freigegeben');
+let reason = String(a.discount_reason || '').trim();
+if (akt && akt.fest) reason = 'Aktion: ' + akt.name;
+else if (akt && d > 0 && reason) reason = 'Aktion ' + akt.name + ': ' + reason;
+if (d > 0 && !reason) return reject('discount_reason_missing', 'Begründung für Rabatt fehlt');
+const used = akt && d > 0 ? akt : null;
+const final = Math.round(list * (100 - d)) / 100;
+if (!(final > 0)) return reject('price_invalid', 'Endpreis muss über 0 liegen');
+const days = Number(cfg.angebot_gueltig_tage || 7);
+let validUntil = DateTime.now().setZone(tz).plus({ days: days }).toISODate();
+// Angebot gilt höchstens bis zum Ende der Aktion
+if (used && used.gueltig_bis && used.gueltig_bis < validUntil) validUntil = used.gueltig_bis;
+const rec = {
+  'Angebot-ID': req.key,
+  'Listenpreis': list,
+  'Rabatt': d / 100,
+  'Rabattgrund': d > 0 ? reason.slice(0, 200) : '',
+  'Endpreis': final,
+  'Gültig bis': validUntil,
+  'Status': 'draft',
+  'Testdaten': lead['Testdaten'] === true,
+  'Lead': [lead.id],
+};
+if (positionen) { rec['Kanäle'] = positionen.map((p) => p.kanal_id); rec['Positionen'] = JSON.stringify(positionen); } else rec['Paket'] = [pkg.id];
+if (call) rec['Anruf'] = [call.id];
+if (campaign) rec['Kampagne'] = [campaign];
+if (used) rec['Aktion'] = [used.id];
+const leadUpdate = { id: lead.id };
+if (!positionen) leadUpdate['Empfohlenes Paket'] = [pkg.id];
+const next = raise(lead['Status'], 'proposal_pending');
+if (next) leadUpdate['Status'] = next;
+return [{ json: Object.assign(rec, { _action: 'create', _lead: leadUpdate, _response: ok({ offer_id: req.key, package_name: name, positionen: positionen || undefined, list_price: list, discount_percent: d, final_price: final, valid_until: validUntil, aktion: used ? { name: used.name, prozent: used.prozent, gueltig_bis: used.gueltig_bis } : undefined }) }) }];`
+    }
+  },
+  output: [{ json: { 'Angebot-ID': 'call-TEST-0001:create_offer:2', Endpreis: 1490, _action: 'create', _lead: { id: 'recTESTLEAD000001', Status: 'proposal_pending' }, _response: { ok: true, data: { offer_id: 'call-TEST-0001:create_offer:2' } } } }]
+});
+
+const offerRoute = switchCase({
+  version: 3.5,
+  config: {
+    name: 'Offer: create?',
+    parameters: {
+      mode: 'rules',
+      rules: {
+        values: [
+          { renameOutput: true, outputKey: 'create', conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'create' }], combinator: 'and' } }
+        ]
+      },
+      options: { fallbackOutput: 'extra', renameFallbackOutput: 'reply' }
+    }
+  }
+});
+
+const offerCreate = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: create record',
+    parameters: { resource: 'record', operation: 'create', authentication: 'airtableTokenApi', base: BASE, table: T_ANGEBOTE, columns: AUTO, options: { typecast: true, ignoreFields: '_action,_lead,_response' } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recOFFER000000001' } }]
+});
+
+const offerLeadPayload = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Offer: lead payload', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Offer: calculate').first().json._lead }];` } },
+  output: [{ json: { id: 'recTESTLEAD000001', Status: 'proposal_pending' } }]
+});
+
+const offerUpdateLead = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Offer: update lead',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const offerResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Offer result', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Offer: calculate').first().json._response }];` } },
+  output: [{ json: { ok: true, data: { offer_id: 'call-TEST-0001:create_offer:2' } } }]
+});
+
+const fuFindOffer = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Follow-up: find offer',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_ANGEBOTE, returnAll: false, limit: 1, filterByFormula: expr("{Angebot-ID}='{{ String($('Validate request').first().json.args.offer_id || '-').replace(/[^A-Za-z0-9_:-]/g, '') }}'") },
+    credentials: AT
+  },
+  output: [{ json: {} }]
+});
+
+const fuPackages = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Follow-up: list packages',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_PAKETE, returnAll: true, sort: { property: [{ field: 'Reihenfolge', direction: 'asc' }] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recPAKET000000001', 'Paket-ID': 'MULTI_M', Name: 'Paket M', Leistungen: 'Text', 'Listenpreis netto': 1490, Aktiv: true } }]
+});
+
+const fuPrepare = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Follow-up: prepare',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const offer = rows('Follow-up: find offer')[0];
+const pkgs = rows('Follow-up: list packages');
+const eur = (n) => Number(n).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+const reject = (c, m) => [{ json: { _action: 'reject', _response: fail(c, m) } }];
+const type = a.followup_type;
+if (!['offer', 'recap', 'material'].includes(type)) return reject('followup_type_invalid', 'followup_type ungültig');
+const vars = {};
+let angebotId = '';
+if (type === 'offer') {
+  if (!offer) return reject('offer_not_found', 'Angebot nicht gefunden');
+  if (!Array.isArray(offer['Lead']) || offer['Lead'][0] !== lead.id) return reject('offer_lead_mismatch', 'Angebot gehört zu einem anderen Lead');
+  if (!['draft', 'sent'].includes(offer['Status'])) return reject('offer_not_open', 'Angebot ist nicht mehr offen');
+  let pos = [];
+  try { pos = JSON.parse(offer['Positionen'] || '[]'); } catch (e) { pos = []; }
+  if (!Array.isArray(pos)) pos = [];
+  angebotId = offer.id;
+  if (pos.length) {
+    // Angebot aus Kanal-Positionen (#136 Schritt 5): Name je Kanal, Laufzeit und Verkaufspreis netto
+    vars.paket = pos.map((p) => p.name).join(' + ');
+    vars.leistungen = '\\n' + pos.map((p) => '- ' + p.name + (p.laufzeit_tage && !/Tage/i.test(p.name) ? ', ' + p.laufzeit_tage + ' Tage' : '') + ': ' + eur(p.preis_netto) + ' netto').join('\\n');
+  } else {
+    const pkg = pkgs.find((p) => Array.isArray(offer['Paket']) && p.id === offer['Paket'][0]);
+    if (!pkg) return reject('package_not_found', 'Paket zum Angebot fehlt');
+    vars.paket = pkg['Name'];
+    vars.leistungen = pkg['Leistungen'];
+  }
+  vars.endpreis = eur(offer['Endpreis']);
+  // #213: Rabatt mit Name der Aktion (Rabattgrund beginnt dann mit „Aktion“); für eine Zeile in offer_v1
+  const rp = Math.round(Number(offer['Rabatt'] || 0) * 1000) / 10;
+  vars.rabatt = rp > 0 ? String(rp).replace('.', ',') + ' %' + (offer['Rabattgrund'] ? ' (' + String(offer['Rabattgrund']).slice(0, 120) + ')' : '') : 'kein Rabatt';
+  vars.gueltig_bis = DateTime.fromISO(offer['Gültig bis']).toFormat('dd.MM.yyyy');
+}
+if (type === 'recap') {
+  vars.zusammenfassung = String(a.summary || '').trim();
+  vars.naechster_schritt = String(a.agreed_next_contact || '').trim();
+}
+if (type === 'material') {
+  vars.paketuebersicht = pkgs.filter((p) => p['Aktiv'] === true).map((p) => '- ' + p['Name'] + ': ' + (p['Leistungen'] || '') + ' (' + eur(p['Listenpreis netto']) + ' netto)').join('\\n');
+  vars.rueckruf = String(a.agreed_next_contact || '').trim();
+}
+return [{ json: { _action: 'send', zweck: type, lead_id: lead.id, empfaenger: String(a.email || '').trim(), fu_id: req.key, angebot_id: angebotId, vars: vars } }];`
+    }
+  },
+  output: [{ json: { _action: 'send', zweck: 'offer', lead_id: 'recTESTLEAD000001', empfaenger: 'anna@example.com', fu_id: 'call-TEST-0001:send_followup:3', angebot_id: 'recOFFER000000001', vars: { paket: 'Paket M' } } }]
+});
+
+const fuCanSend = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Follow-up: send?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'send' }], combinator: 'and' } }
+  }
+});
+
+const fuSendMail = node({
+  type: 'n8n-nodes-base.executeWorkflow',
+  version: 1.4,
+  config: {
+    name: 'Follow-up: send mail',
+    parameters: { source: 'database', workflowId: MAIL_WF, mode: 'once', options: { waitForSubWorkflow: true } }
+  },
+  output: [{ json: { ok: true, data: { fu_id: 'call-TEST-0001:send_followup:3', status: 'sent' } } }]
+});
+
+const fuOfferSent = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Follow-up: offer sent?',
+    parameters: {
+      conditions: {
+        options: COND,
+        conditions: [
+          { leftValue: expr('{{ $json.ok }}'), operator: { type: 'boolean', operation: 'true', singleValue: true } },
+          { leftValue: expr("{{ $('Follow-up: prepare').first().json.angebot_id }}"), operator: { type: 'string', operation: 'notEmpty', singleValue: true } }
+        ],
+        combinator: 'and'
+      }
+    }
+  }
+});
+
+const fuOfferPayload = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Follow-up: offer payload', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: { id: $('Follow-up: prepare').first().json.angebot_id, 'Status': 'sent', 'Gesendet am': new Date().toISOString() } }];` } },
+  output: [{ json: { id: 'recOFFER000000001', Status: 'sent' } }]
+});
+
+const fuUpdateOffer = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Follow-up: mark offer sent',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_ANGEBOTE, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recOFFER000000001' } }]
+});
+
+const fuResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Follow-up result',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const p = $('Follow-up: prepare').first().json;
+if (p._action !== 'send') return [{ json: p._response }];
+const m = $('Follow-up: send mail').first().json;
+return [{ json: m && typeof m.ok === 'boolean' ? m : { ok: false, error: { code: 'mail_failed', message: 'Mail-Baustein ohne Antwort' } } }];`
+    }
+  },
+  output: [{ json: { ok: true, data: { fu_id: 'call-TEST-0001:send_followup:3', status: 'sent' } } }]
+});
+
+const terminFindExisting = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Appointment: find existing',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_TERMINE, returnAll: false, limit: 1, filterByFormula: expr("{Termin-ID}='{{ $('Validate request').first().json.key }}'") },
+    credentials: AT
+  },
+  output: [{ json: {} }]
+});
+
+const terminPrepare = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Appointment: check slot',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const call = rows('Find call')[0];
+const existing = rows('Appointment: find existing')[0];
+const reject = (c, m) => [{ json: { _action: 'reject', _response: fail(c, m) } }];
+if (existing) return [{ json: { _action: 'done', _response: ok({ termin_id: existing['Termin-ID'], start: existing['Start'], duplicate: true }) } }];
+if (lead['DNC'] === true) return reject('lead_dnc', 'Lead steht auf DNC');
+const start = DateTime.fromISO(String(a.start_iso || ''), { setZone: true }).setZone(tz);
+if (!start.isValid) return reject('start_invalid', 'Startzeit ungültig (ISO 8601 erwartet)');
+const now = DateTime.now().setZone(tz);
+if (start < now.plus({ minutes: 30 })) return reject('start_too_soon', 'Termin muss mindestens 30 Minuten in der Zukunft liegen');
+if (start > now.plus({ days: 60 })) return reject('start_too_far', 'Termin höchstens 60 Tage im Voraus');
+const topic = String(a.topic || '').trim();
+if (!topic) return reject('topic_missing', 'Thema des Zweittermins fehlt (topic): Anliegen und Stand des Gesprächs angeben');
+const dur = Number(cfg.termin_dauer_min || 20);
+const end = start.plus({ minutes: dur });
+// #508: Wochenende fest gesperrt, auch wenn call_days 6 oder 7 enthält.
+const days = String(cfg.call_days || '1,2,3,4,5').split(',').map((x) => Number(x.trim())).filter((x) => x >= 1 && x <= 5);
+const hm = (s, d) => { const p = String(s || d).split(':'); return start.set({ hour: Number(p[0]), minute: Number(p[1] || 0), second: 0, millisecond: 0 }); };
+if (!days.includes(start.weekday) || start < hm(cfg.call_window_start, '09:00') || end > hm(cfg.call_window_end, '17:00') || start > hm(cfg.call_window_end, '17:00').minus({ minutes: 15 })) {
+  return reject('outside_call_hours', 'Termin liegt außerhalb der Anrufzeiten (' + (cfg.call_window_start || '09:00') + '–' + (cfg.call_window_end || '17:00') + ', Tage ' + (days.join(',') || 'keine: Config call_days enthält keinen Werktag') + ')');
+}
+const cal = cfg.kalender_dienst || '';
+if (!['google_calendar', 'none', ''].includes(cal)) return reject('calendar_unsupported', 'kalender_dienst "' + cal + '" ist nicht angebunden');
+const durch = cfg.zweittermin_durch === 'mensch' ? 'mensch' : 'agent';
+const email = String(a.email || '').trim();
+return [{ json: {
+  _action: 'create',
+  calendar: cal === 'google_calendar',
+  calendar_id: cfg.kalender_id || '',
+  start: start.toISO(),
+  end: end.toISO(),
+  dauer: dur,
+  durch: durch,
+  email: email,
+  title: 'StepSales Zweittermin: ' + (lead['Firma'] || ''),
+  description: 'Thema: ' + topic + '\\nAnsprechpartner: ' + (lead['Ansprechpartner'] || '-') + '\\nTelefon: ' + (lead['Telefon'] || '-') + '\\nDurchführung: ' + durch + '\\nTermin-ID: ' + req.key,
+  topic: topic.slice(0, 500),
+  lead_id: lead.id,
+  lead_status: lead['Status'] || 'new',
+  testdaten: lead['Testdaten'] === true,
+  call_rec: call ? call.id : '',
+  termin_label: start.setLocale('de').toFormat("cccc, dd.MM.yyyy 'um' HH:mm 'Uhr'"),
+} }];`
+    }
+  },
+  output: [{ json: { _action: 'create', calendar: true, calendar_id: 'kalender@example.com', start: '2026-12-01T10:30:00.000+01:00', end: '2026-12-01T10:50:00.000+01:00', durch: 'agent', email: 'anna@example.com', title: 'StepSales Zweittermin', description: 'Thema', lead_id: 'recTESTLEAD000001', lead_status: 'reached', testdaten: true, call_rec: 'recCALL0000000001', termin_label: 'Dienstag, 01.12.2026 um 10:30 Uhr' } }]
+});
+
+const terminCanCreate = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Appointment: create?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'create' }], combinator: 'and' } }
+  }
+});
+
+const terminNeedsCalendar = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Appointment: calendar?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json.calendar }}'), operator: { type: 'boolean', operation: 'true', singleValue: true } }], combinator: 'and' } }
+  }
+});
+
+const terminCalendar = node({
+  type: 'n8n-nodes-base.googleCalendar',
+  version: 1.3,
+  config: {
+    name: 'Appointment: calendar event',
+    parameters: {
+      resource: 'event',
+      operation: 'create',
+      calendar: { __rl: true, mode: 'id', value: expr('{{ $json.calendar_id }}') },
+      start: expr('{{ $json.start }}'),
+      end: expr('{{ $json.end }}'),
+      additionalFields: { summary: expr('{{ $json.title }}'), description: expr('{{ $json.description }}'), sendUpdates: 'none', visibility: 'private' }
+    },
+    credentials: { googleCalendarOAuth2Api: newCredential('StepSales Google Calendar') }
+  },
+  output: [{ json: { id: 'evt0000000001', htmlLink: 'https://calendar.google.com/event?eid=x' } }]
+});
+
+const terminBuild = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Appointment: build records',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const p = $('Appointment: check slot').first().json;
+const calRan = $('Appointment: calendar event').isExecuted;
+const eventId = calRan ? String($('Appointment: calendar event').first().json.id || '') : '';
+const rec = {
+  'Termin-ID': $('Validate request').first().json.key,
+  'Start': p.start,
+  'Dauer Min': p.dauer,
+  'Durchführung': p.durch,
+  'Status': 'scheduled',
+  'Kalender-Event-ID': eventId,
+  'Kontext für Agent': p.topic,
+  'Testdaten': p.testdaten,
+  'Lead': [p.lead_id],
+};
+if (p.call_rec) rec['Erstgespräch'] = [p.call_rec];
+return [{ json: rec }];`
+    }
+  },
+  output: [{ json: { 'Termin-ID': 'call-TEST-0001:schedule_second_call:4', Start: '2026-12-01T10:30:00.000+01:00', Status: 'scheduled', Lead: ['recTESTLEAD000001'] } }]
+});
+
+const terminCreate = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Appointment: create record',
+    parameters: { resource: 'record', operation: 'create', authentication: 'airtableTokenApi', base: BASE, table: T_TERMINE, columns: AUTO, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTERMIN00000001' } }]
+});
+
+const terminLeadPayload = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Appointment: lead payload',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const p = $('Appointment: check slot').first().json;
+const RANK = ['new', 'reached', 'qualified', 'proposal_pending', 'second_call_scheduled', 'negotiating', 'verbally_closed', 'payment_pending', 'paid', 'onboarding_pending', 'fulfilled'];
+const u = { id: p.lead_id, 'Nächster Schritt': 'second_appointment_booked' };
+const cur = p.lead_status;
+if (RANK.includes(cur) && RANK.indexOf(cur) < RANK.indexOf('second_call_scheduled')) u['Status'] = 'second_call_scheduled';
+if (p.durch === 'agent') {
+  u['Nächster Versuch'] = p.start;
+  u['Wählbar'] = true;
+  u['Versuche'] = 0;
+} else {
+  u['Wählbar'] = false;
+}
+return [{ json: u }];`
+    }
+  },
+  output: [{ json: { id: 'recTESTLEAD000001', Status: 'second_call_scheduled' } }]
+});
+
+const terminUpdateLead = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Appointment: update lead',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const terminHasEmail = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Appointment: confirm by mail?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr("{{ $('Appointment: check slot').first().json.email }}"), operator: { type: 'string', operation: 'notEmpty', singleValue: true } }], combinator: 'and' } }
+  }
+});
+
+const terminMailInput = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Appointment: mail input',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const p = $('Appointment: check slot').first().json;
+return [{ json: { zweck: 'appointment_confirmation', lead_id: p.lead_id, empfaenger: p.email, fu_id: $('Validate request').first().json.key + ':mail', angebot_id: '', vars: { termin: p.termin_label } } }];`
+    }
+  },
+  output: [{ json: { zweck: 'appointment_confirmation', lead_id: 'recTESTLEAD000001', empfaenger: 'anna@example.com', fu_id: 'call-TEST-0001:schedule_second_call:4:mail', vars: { termin: 'Dienstag' } } }]
+});
+
+const terminSendMail = node({
+  type: 'n8n-nodes-base.executeWorkflow',
+  version: 1.4,
+  config: {
+    name: 'Appointment: send confirmation',
+    parameters: { source: 'database', workflowId: MAIL_WF, mode: 'once', options: { waitForSubWorkflow: true } }
+  },
+  output: [{ json: { ok: true, data: { fu_id: 'call-TEST-0001:schedule_second_call:4:mail', status: 'sent' } } }]
+});
+
+const terminResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Appointment result',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const p = $('Appointment: check slot').first().json;
+if (p._action !== 'create') return [{ json: p._response }];
+const mailRan = $('Appointment: send confirmation').isExecuted;
+const mail = mailRan ? $('Appointment: send confirmation').first().json : null;
+return [{ json: { ok: true, data: {
+  termin_id: $('Validate request').first().json.key,
+  start: p.start,
+  durchfuehrung: p.durch,
+  confirmation_mail: mail ? (mail.ok ? 'sent' : 'failed: ' + ((mail.error && mail.error.code) || 'unknown')) : 'not_requested',
+} } }];`
+    }
+  },
+  output: [{ json: { ok: true, data: { termin_id: 'call-TEST-0001:schedule_second_call:4', start: '2026-12-01T10:30:00.000+01:00' } } }]
+});
+
+// send_payment_link (#144, ADR-0024): prüft hier, was ohne Stripe prüfbar ist, und ruft dann „StepSales – Zahlung“ (Create invoice) auf.
+// Solange Config.payment_enabled nicht 'true' ist, wird der Sub-Workflow gar nicht aufgerufen.
+const paymentCheck = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Payment link: check',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const reject = (c, m) => [{ json: { _action: 'reply', _response: fail(c, m) } }];
+if (cfg.payment_enabled !== 'true') return reject('payment_not_enabled', 'Rechnungen sind noch nicht freigeschaltet. Angebot per Mail senden; das Team schickt die Rechnung.');
+const offerId = String(a.offer_id || '').trim();
+if (!offerId) return reject('offer_not_found', 'offer_id fehlt');
+const email = String(a.email || '').trim();
+if (!/^[^@\\s]+@[^@\\s]+[.][^@\\s]+$/.test(email)) return reject('invalid_email', 'E-Mail ungültig');
+if (lead['DNC'] === true || lead['Status'] === 'dnc') return reject('lead_dnc', 'Lead steht auf DNC');
+const one = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();
+if (one(lead['Rechnung Straße']).length < 3 || !/^\\d{5}$/.test(one(lead['Rechnung PLZ'])) || one(lead['Rechnung Ort']).length < 2) return reject('billing_address_missing', 'Rechnungsanschrift fehlt. Erst Firmenname, Straße mit Hausnummer, PLZ und Ort bestätigen lassen und mit save_billing_address speichern.');
+return [{ json: { _action: 'invoice', angebot_id: offerId, email: email, lead_id: lead.id } }];`
+    }
+  },
+  output: [{ json: { _action: 'invoice', angebot_id: 'call-TEST-0001:create_offer:2', email: 'anna@example.com', lead_id: 'recTESTLEAD000001' } }]
+});
+
+const paymentCanInvoice = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Payment link: create?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'invoice' }], combinator: 'and' } }
+  }
+});
+
+const paymentInvoice = node({
+  type: 'n8n-nodes-base.executeWorkflow',
+  version: 1.4,
+  config: {
+    name: 'Payment link: create invoice',
+    parameters: { source: 'database', workflowId: ZAHLUNG_WF, mode: 'once', options: { waitForSubWorkflow: true } }
+  },
+  output: [{ json: { ok: true, data: { payment_ref: 'in_TEST000000001', invoice_number: 'SA-0001', amount: 1773.1, due_date: '2026-12-10', existing: false, sent: true } } }]
+});
+
+const paymentResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Payment link result',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: `const c = $('Payment link: check').first().json;
+if (c._action !== 'invoice') return [{ json: c._response }];
+const r = $('Payment link: create invoice').first().json;
+if (!r || typeof r.ok !== 'boolean') return [{ json: { ok: false, error: { code: 'payment_failed', message: 'Zahlungs-Baustein ohne Antwort' } } }];
+if (!r.ok) return [{ json: r }];
+const d = r.data || {};
+// Offene Rechnung aus einem früheren Aufruf, deren Versand nicht belegt ist: nicht als verschickt melden.
+if (d.existing === true && d.sent !== true) return [{ json: { ok: false, error: { code: 'invoice_send_failed', message: 'Die Rechnung ist angelegt, wurde aber nicht verschickt. Das Team verschickt sie.' } } }];
+// Der Link zur Bezahlseite geht nicht an das Modell: Er steht in der Mail von Stripe, am Telefon ist er nutzlos.
+return [{ json: { ok: true, data: { payment_ref: d.payment_ref, status: d.existing === true ? 'already_sent' : 'sent', invoice_number: d.invoice_number || null, amount: d.amount, due_date: d.due_date || null } } }];`
+    }
+  },
+  output: [{ json: { ok: true, data: { payment_ref: 'in_TEST000000001', status: 'sent' } } }]
+});
+
+// save_billing_address (#143, ADR-0025): im Gespräch bestätigte Rechnungsanschrift am Lead speichern.
+const billingCompute = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Billing address: compute',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const reject = (c, m) => [{ json: { _action: 'reply', _response: fail(c, m) } }];
+const one = (v, n) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim().slice(0, n);
+if (a.confirmed !== true) return reject('address_not_confirmed', 'Anschrift erst vorlesen und von der Person bestätigen lassen (confirmed=true)');
+const company = one(a.company_name, 200);
+const street = one(a.street, 200);
+const plz = one(a.postal_code, 10);
+const city = one(a.city, 120);
+const missing = [];
+if (company.length < 2) missing.push('company_name');
+if (street.length < 3) missing.push('street');
+if (!/^\\d{5}$/.test(plz)) missing.push('postal_code');
+if (city.length < 2) missing.push('city');
+if (missing.length) return reject('address_incomplete', 'Fehlt oder ungültig: ' + missing.join(', '));
+return [{ json: { _action: 'save', id: lead.id, 'Rechnungsempfänger': company, 'Rechnung Straße': street, 'Rechnung PLZ': plz, 'Rechnung Ort': city, 'Rechnungsanschrift bestätigt am': DateTime.now().toUTC().toISO(), _response: ok({ lead_id: lead.id, company_name: company, street: street, postal_code: plz, city: city }) } }];`
+    }
+  },
+  output: [{ json: { _action: 'save', id: 'recTESTLEAD000001', 'Rechnungsempfänger': 'TEST Musterbau GmbH', 'Rechnung Straße': 'Teststraße 1', 'Rechnung PLZ': '10115', 'Rechnung Ort': 'Berlin', _response: { ok: true, data: { lead_id: 'recTESTLEAD000001' } } } }]
+});
+
+const billingCanSave = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Billing address: save?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'save' }], combinator: 'and' } }
+  }
+});
+
+const billingUpdate = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Billing address: update lead',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, columns: ID_MATCH, options: { typecast: true, ignoreFields: '_response,_action' } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const billingResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Billing address result', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Billing address: compute').first().json._response }];` } },
+  output: [{ json: { ok: true, data: { lead_id: 'recTESTLEAD000001' } } }]
+});
+
+const outcomeDecide = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Outcome: decide',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const lead = flat($('Get lead').first().json);
+const call = rows('Find call')[0];
+const reject = (c, m) => [{ json: { _action: 'reject', _response: fail(c, m) } }];
+const AGENT = ['closed', 'second_appointment_booked', 'offer_promised', 'material_promised', 'callback_agreed', 'no_fit', 'no_interest', 'dnc_requested', 'wrong_person'];
+const TECH = ['no_answer', 'voicemail', 'failed'];
+const technical = a.technical === true;
+const outcome = a.outcome;
+if (!(technical ? TECH.concat(AGENT) : AGENT).includes(outcome)) return reject('outcome_invalid', 'outcome ungültig');
+if (call && Array.isArray(call['Lead']) && call['Lead'].length && call['Lead'][0] !== lead.id) return reject('call_lead_mismatch', 'Anruf gehört zu einem anderen Lead');
+const now = DateTime.now().setZone(tz);
+if (call && call['Ergebnis']) {
+  const prev = call['Ergebnis'];
+  // #516: Ein Sperrwunsch geht nie verloren. Er stuft ein schon gespeichertes Ergebnis hoch (z. B. erst
+  // Rückruf, dann „rufen Sie nicht mehr an“), und ein Lead ohne DNC nach gespeichertem dnc_requested
+  // (Lead-Update war gescheitert) bekommt die Sperre bei der Wiederholung nachgetragen.
+  // Hochstufen und Nachtragen nur kurz nach dem Anruf (Gesprächsende bzw. Wiederholung durch den
+  // Agenten), damit eine späte Wiederholung keine von Hand aufgehobene Sperre zurücksetzt (PR #531).
+  const recent = !call['Ende'] || now.diff(DateTime.fromISO(call['Ende'])).as('hours') < 24;
+  const upgrade = outcome === 'dnc_requested' && prev !== 'dnc_requested' && recent;
+  // Bis 24 h nach Anrufende trägt jede Wiederholung eine fehlende Sperre nach; dnc_requested bleibt (#533).
+  // Fehlt Ende, gilt der Anruf als frisch: lieber eine Sperre zu viel als eine verlorene (Entscheidung Denis E6).
+  const repair = prev === 'dnc_requested' && lead['DNC'] !== true && recent;
+  if (upgrade || repair) {
+    const ud = { id: lead.id, 'Reserviert bis': null, 'DNC': true, 'Wählbar': false, 'Slot': null, 'Nächster Versuch': null, 'Rückruf am': null };
+    const nd = raise(lead['Status'], 'dnc');
+    if (nd) ud['Status'] = nd;
+    const rec = { 'Call-ID': req.call_id, 'Ergebnis': 'dnc_requested' };
+    if (prev !== 'dnc_requested') {
+      // Der Hinweis auf den Sperrwunsch bleibt immer erhalten; gekürzt wird die alte Zusammenfassung.
+      const note = ('Sperrwunsch nach Ergebnis ' + prev + (a.summary ? ': ' + String(a.summary).trim() : '')).slice(0, 1000);
+      const old = String(call['Zusammenfassung'] || '').trim().slice(0, 2000 - note.length - 1);
+      rec['Zusammenfassung'] = [old, note].filter(Boolean).join('\\n');
+    }
+    const info = upgrade ? { upgraded_from: prev } : { repaired: true };
+    return [{ json: Object.assign(rec, { _action: 'store', _lead: ud, _response: ok(Object.assign({ stored: true, outcome: 'dnc_requested' }, info)) }) }];
+  }
+  return [{ json: { _action: 'done', _response: ok({ stored: false, already_logged: true, outcome: prev }) } }];
+}
+const LV = ['high', 'medium', 'low'];
+const OBJ = ['price', 'timing', 'trust', 'authority', 'existing_provider', 'no_need', 'other'];
+const summary = [String(a.summary || '').trim(), a.next_step ? 'Nächster Schritt: ' + String(a.next_step).trim() : ''].filter(Boolean).join('\\n').slice(0, 2000);
+const callRec = {
+  'Call-ID': req.call_id,
+  'Agent': req.agent,
+  'Ergebnis': outcome,
+  'Zusammenfassung': summary,
+  'Konfidenz': LV.includes(a.confidence) ? a.confidence : 'medium',
+  'Ende': now.toUTC().toISO(),
+  'Testdaten': lead['Testdaten'] === true,
+  'Lead': [lead.id],
+};
+if (OBJ.includes(a.objection_type)) callRec['Einwand-Typ'] = a.objection_type;
+if (call && call['Start']) callRec['Dauer Sek'] = Math.max(0, Math.round(now.diff(DateTime.fromISO(call['Start'])).as('seconds')));
+const STATUS = { closed: 'verbally_closed', second_appointment_booked: 'second_call_scheduled', offer_promised: 'proposal_pending', material_promised: 'reached', callback_agreed: 'reached', no_fit: 'no_fit', no_interest: 'closed_lost', dnc_requested: 'dnc' };
+const u = { id: lead.id, 'Reserviert bis': null };
+const next = raise(lead['Status'], STATUS[outcome]);
+if (next) u['Status'] = next;
+const STEPS = ['closed', 'second_appointment_booked', 'offer_promised', 'material_promised', 'callback_agreed', 'no_fit', 'no_interest'];
+if (STEPS.includes(outcome)) u['Nächster Schritt'] = outcome;
+if (LV.includes(a.interest_level)) u['Interesse'] = a.interest_level;
+if (OBJ.includes(a.objection_type)) u['Einwand-Typ'] = a.objection_type;
+const note = (t) => { u['Fehlernotiz'] = now.toFormat('dd.MM.yyyy HH:mm') + ' ' + t; };
+// Wiederwahl bei Nichterreichen (ADR-0016): je Zyklus 2 Anruftage mit je 2 Versuchen in verschiedenen Zeitfenstern
+const SLOTS = String(cfg.retry_slots || '09:00-11:30,13:00-15:00,15:00-16:45').split(',').map((s) => s.trim()).filter(Boolean).map((s) => { const p = s.split('-'); return { a: p[0].trim(), b: (p[1] || p[0]).trim() }; });
+// #508: Wochenende fest gesperrt, auch wenn call_days 6 oder 7 enthält. Bleibt kein Werktag übrig
+// (z. B. call_days = 6,7), plant die Wiederwahl mit Mo–Fr; der Dispatcher wählt dann ohnehin nicht.
+const callDaysRaw = String(cfg.call_days || '1,2,3,4,5').split(',').map((x) => Number(x.trim())).filter((x) => x >= 1 && x <= 5);
+const callDays = callDaysRaw.length ? callDaysRaw : [1, 2, 3, 4, 5];
+const blocked = String(cfg.sperrtage || '').split(/[\\s,;]+/).map((x) => x.trim()).filter(Boolean);
+const isCallDay = (d) => callDays.includes(d.weekday) && !blocked.includes(d.toISODate());
+const at = (d, hm) => { const p = String(hm).split(':'); return d.set({ hour: Number(p[0]), minute: Number(p[1] || 0), second: 0, millisecond: 0 }); };
+const stepDays = (d, n, dir) => { let x = d; let c = 0; let g = 0; while (c < n && g < 90) { x = x.plus({ days: dir }); if (isCallDay(x)) c += 1; g += 1; } return x; };
+const cycles = Math.max(1, Number(cfg.retry_cycles || 3));
+const cycleDays = Math.max(1, Number(cfg.retry_cycle_days || 7));
+const dayGap = Math.max(1, Number(cfg.retry_day_gap_workdays || 2));
+const minGap = Math.max(0, Number(cfg.retry_min_gap_minutes || 90));
+const maxAttempts = Math.max(1, Math.min(Number(cfg.max_attempts || 12), cycles * 4));
+const PAIRS = String(cfg.retry_cycle_windows || '0+1,1+2,0+2').split(',').map((s) => s.split('+').map((x) => Number(x.trim()))).filter((p) => p.length === 2 && p.every((x) => Number.isInteger(x) && x >= 0 && x < SLOTS.length));
+const pairFor = (c) => (PAIRS.length ? PAIRS[c % PAIRS.length] : [0, SLOTS.length - 1]);
+const planRetry = () => {
+  // attempts = Versuche inkl. dieses Anrufs. Position im Zyklus: 1 und 3 = zweiter Versuch des Tages, 2 = zweiter Anruftag, 0 = neuer Zyklus
+  const attempts = Math.max(1, Number(lead['Versuche']) || 0);
+  if (attempts >= maxAttempts) return null;
+  const last = (call && call['Start'] ? DateTime.fromISO(call['Start']) : now).setZone(tz);
+  const today = last.startOf('day');
+  const pair = pairFor(Math.floor(attempts / 4));
+  const pos = attempts % 4;
+  const second = pos === 1 || pos === 3;
+  const slot = second ? pair[1] : pair[0];
+  let day;
+  if (second) day = today;
+  else if (pos === 2) day = stepDays(today, dayGap, 1);
+  else { day = stepDays(today, dayGap, -1).plus({ days: cycleDays }); let guard = 0; while (!isCallDay(day) && guard < 366) { day = day.plus({ days: 1 }); guard += 1; } }
+  const s = SLOTS[slot];
+  const pick = (d) => { const start = at(d, s.a); const len = Math.max(1, Math.round(at(d, s.b).diff(start).as('minutes'))); return start.plus({ minutes: Math.floor(Math.random() * Math.max(1, Math.floor(len * 0.6))) }); };
+  let when = pick(day);
+  if (second) {
+    const earliest = last.plus({ minutes: minGap });
+    if (when < earliest) when = earliest;
+    if (when > at(day, s.b)) when = pick(stepDays(today, 1, 1));
+  }
+  return { when: when, slot: slot, attempts: attempts };
+};
+// Rückruf (#60): genaue Zeit, Tag (YYYY-MM-DD) oder Woche (YYYY-Www); ohne Uhrzeit callback_default_time, ohne Angabe callback_default_days; immer ins Anruffenster
+const winA = cfg.call_window_start || '09:00';
+const winB = cfg.call_window_end || '17:00';
+const cbTime = /^[0-9]{1,2}:[0-9]{2}$/.test(cfg.callback_default_time || '') ? cfg.callback_default_time : '10:00';
+const cbDays = Math.max(1, Number(cfg.callback_default_days || 7));
+const intoWindow = (t) => {
+  let x = t.setZone(tz);
+  for (let g = 0; g < 90; g += 1) {
+    if (!isCallDay(x)) { x = x.plus({ days: 1 }); continue; }
+    if (x < at(x, winA)) return at(x, winA);
+    if (x > at(x, winB).minus({ minutes: 15 })) { x = at(x.plus({ days: 1 }), winA); continue; }
+    return x;
+  }
+  return x;
+};
+const planCallback = (raw) => {
+  const fallback = (why) => ({ when: intoWindow(at(now.plus({ days: cbDays }), cbTime)), note: why + ' – Standard-Rückruf gesetzt, bitte prüfen' });
+  let want;
+  if (/^[0-9]{4}-W[0-9]{2}$/.test(raw) || /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(raw)) {
+    const d = DateTime.fromISO(raw, { zone: tz });
+    if (!d.isValid) return fallback('Rückruf mit ungültiger Angabe');
+    want = at(d, cbTime);
+    if (want <= now) want = d.hasSame(now, raw.includes('W') ? 'week' : 'day') ? now.plus({ hours: 1 }) : null;
+    if (!want) return fallback('Rückrufdatum liegt in der Vergangenheit');
+  } else if (raw) {
+    const d = DateTime.fromISO(raw, { setZone: true });
+    if (!d.isValid) return fallback('Rückruf mit ungültiger Angabe');
+    if (d <= now) return fallback('Rückrufzeit liegt in der Vergangenheit');
+    want = d.setZone(tz);
+  } else {
+    return fallback('Rückruf ohne Zeitangabe');
+  }
+  const when = intoWindow(want);
+  return { when: when, note: +when !== +want ? 'Rückruf außerhalb der Anrufzeiten – auf ' + when.toFormat('dd.MM.yyyy HH:mm') + ' verschoben' : '' };
+};
+if (outcome !== 'no_answer' && outcome !== 'voicemail') u['Slot'] = null;
+if (outcome === 'dnc_requested') { u['DNC'] = true; u['Wählbar'] = false; }
+else if (outcome === 'no_fit' || outcome === 'no_interest') { u['Wählbar'] = false; }
+else if (outcome === 'callback_agreed') {
+  const cb = planCallback(String(a.callback_iso || '').trim());
+  u['Rückruf am'] = cb.when.toUTC().toISO(); u['Nächster Versuch'] = cb.when.toUTC().toISO(); u['Wählbar'] = true; u['Versuche'] = 0;
+  if (cb.note) note(cb.note);
+}
+else if (outcome === 'second_appointment_booked') { }
+else if (outcome === 'wrong_person') { u['Wählbar'] = false; note('Falsche Person erreicht – Ansprechpartner prüfen'); }
+else if (outcome === 'no_answer' || outcome === 'voicemail') {
+  const plan = planRetry();
+  if (!plan) { u['Wählbar'] = false; u['Slot'] = null; if (['', 'new', 'reached'].includes(lead['Status'] || '')) u['Status'] = 'inactive'; note('Nach ' + maxAttempts + ' Versuchen nicht erreicht – inaktiv'); }
+  else { u['Nächster Versuch'] = plan.when.toUTC().toISO(); u['Slot'] = plan.slot; }
+}
+else if (outcome === 'failed') { u['Wählbar'] = false; note('Technischer Abbruch: ' + summary.slice(0, 300)); }
+else { u['Wählbar'] = false; }
+return [{ json: Object.assign(callRec, { _action: 'store', _lead: u, _response: ok({ stored: true, outcome: outcome, next_attempt: u['Nächster Versuch'] || null }) }) }];`
+    }
+  },
+  output: [{ json: { 'Call-ID': 'call-TEST-0001', Ergebnis: 'offer_promised', _action: 'store', _lead: { id: 'recTESTLEAD000001' }, _response: { ok: true, data: { stored: true } } } }]
+});
+
+const outcomeStore = ifElse({
+  version: 2.2,
+  config: {
+    name: 'Outcome: store?',
+    parameters: { conditions: { options: COND, conditions: [{ leftValue: expr('{{ $json._action }}'), operator: { type: 'string', operation: 'equals' }, rightValue: 'store' }], combinator: 'and' } }
+  }
+});
+
+const outcomeUpsertCall = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Outcome: store call',
+    parameters: {
+      resource: 'record', operation: 'upsert', authentication: 'airtableTokenApi', base: BASE, table: T_ANRUFE,
+      columns: { mappingMode: 'autoMapInputData', value: {}, matchingColumns: ['Call-ID'], schema: [{ id: 'Call-ID', displayName: 'Call-ID', required: false, defaultMatch: false, display: true, type: 'string', canBeUsedToMatch: true, removed: false }] },
+      options: { typecast: true, ignoreFields: '_action,_lead,_response' }
+    },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recCALL0000000001' } }]
+});
+
+const outcomeLeadPayload = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Outcome: lead payload', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Outcome: decide').first().json._lead }];` } },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const outcomeUpdateLead = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Outcome: update lead',
+    parameters: { resource: 'record', operation: 'update', authentication: 'airtableTokenApi', base: BASE, table: T_LEADS, columns: ID_MATCH, options: { typecast: true } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recTESTLEAD000001' } }]
+});
+
+const outcomeResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: { name: 'Outcome result', parameters: { mode: 'runOnceForAllItems', jsCode: `return [{ json: $('Outcome: decide').first().json._response }];` } },
+  output: [{ json: { ok: true, data: { stored: true } } }]
+});
+
+const outcomeRefill = node({
+  type: 'n8n-nodes-base.executeWorkflow',
+  version: 1.4,
+  config: {
+    name: 'Outcome: refill lines',
+    notes: 'Läuft nur nach einem gespeicherten Anrufergebnis. Startet den Dispatcher sofort, damit die frei gewordene Leitung nicht bis zum nächsten Takt leer bleibt (ADR-0020). Wartet nicht auf ihn; ein Fehler hier ändert die Antwort an den Agent nicht. Ob gewählt wird, entscheidet allein der Dispatcher (Kill-Switch, Anrufzeiten, Leitungszahl).',
+    onError: 'continueRegularOutput',
+    parameters: { source: 'database', workflowId: DISPATCH_WF, mode: 'once', options: { waitForSubWorkflow: false } }
+  },
+  output: [{ json: { executionId: '1234' } }]
+});
+
+
+// #136 Schritt 4: Kanal-Empfehlung aus dem Katalog. Preis = Kanäle.Verkaufspreis netto aus Airtable (#460, kanalPreis).
+// Einkauf und Listenpreis SC (Marktpreis) verlassen diesen Node nie. Kanal ohne gültigen Verkaufspreis: nicht angeboten.
+const channelsFindActions = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'Channels: find actions',
+    executeOnce: true,
+    alwaysOutputData: true,
+    notes: 'Aktionen (#213). Zeitraum, Kampagne und Ebene prüft der Code-Node danach.',
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_AKTIONEN, returnAll: true, filterByFormula: '{Aktiv}', options: { fields: ['Aktion', 'Kampagne', 'Aktiv', 'Prozent', 'Art', 'Gültig von', 'Gültig bis', 'Gilt für', 'Portal', 'Kanal-Art', 'Kanäle', 'Pakete', 'Priorität'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recAKTTEST000001', Aktion: 'TEST Aktion', Kampagne: ['recKAMPTEST00001'], Aktiv: true, Prozent: 5, Art: 'verhandlungsrabatt_bis', 'Gilt für': 'kampagne' } }]
+});
+
+const listChannels = node({
+  type: 'n8n-nodes-base.airtable',
+  version: 2.2,
+  config: {
+    name: 'List active channels',
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'record', operation: 'search', authentication: 'airtableTokenApi', base: BASE, table: T_KANAELE, returnAll: true, filterByFormula: '{Aktiv}', options: { fields: ['Kanal', 'Art', 'Laufzeit Tage', 'Einkauf netto', 'Listenpreis SC', 'Verkaufspreis netto', 'Enthält', 'Empfehlen wenn', 'Pitch (1 Satz)'] } },
+    credentials: AT
+  },
+  output: [{ json: { id: 'recKANAL000000001', Kanal: 'StepStone (30 Tage)', Art: 'Jobbörse', 'Laufzeit Tage': 30, 'Einkauf netto': 700, 'Listenpreis SC': 1200, 'Verkaufspreis netto': 990, 'Empfehlen wenn': 'Bürokräfte, kaufmännische Stellen', 'Pitch (1 Satz)': 'Die bekannteste Jobbörse für Bürokräfte.' } }]
+});
+
+const channelsResult = node({
+  type: 'n8n-nodes-base.code',
+  version: 2,
+  config: {
+    name: 'Channels result',
+    parameters: {
+      mode: 'runOnceForAllItems',
+      jsCode: PRE + `const MAX = 3;
+const DR = ['niedrig', 'mittel', 'hoch'];
+const dring = DR.includes(String(a.dringlichkeit || '').toLowerCase()) ? String(a.dringlichkeit).toLowerCase() : 'mittel';
+const budget = a.budget == null || a.budget === '' ? null : Number(a.budget);
+if (budget !== null && (!Number.isFinite(budget) || budget <= 0)) return [{ json: fail('invalid_budget', 'budget muss eine positive Zahl (EUR netto) sein') }];
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/ß/g, 'ss');
+const STOP = ['und', 'oder', 'fuer', 'der', 'die', 'das', 'mit', 'bei', 'aus', 'von', 'im', 'in'];
+const words = (s) => norm(s).split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !STOP.includes(w));
+// Kurze Wörter (IT, Bau, Kfz) nur am Wortanfang, sonst träfe „it“ jedes „mit“.
+const hit = (text, w) => w.length >= 4 ? text.includes(w) : text.split(/[^a-z0-9]+/).some((t) => t.startsWith(w));
+const brancheW = words(a.branche);
+const regionW = words(a.region);
+const campaign = [].concat($('Get lead').first().json.Kampagne || ($('Get lead').first().json.fields || {}).Kampagne || [])[0] || '';
+const portal = $('Get lead').first().json['Quelle Portal'] || ($('Get lead').first().json.fields || {})['Quelle Portal'];
+// #460: kein Rabatt auf Kanal-Angebote; Deckel 0 → pickAktion liefert nie eine Aktion.
+const kmax = 0;
+const acts = rows('Channels: find actions');
+const all = rows('List active channels').map((r) => {
+  const preis = kanalPreis(r);
+  if (preis === null) return null;
+  const regel = norm(r['Empfehlen wenn']);
+  const rest = norm([r['Kanal'], r['Art'], r['Enthält']].join(' '));
+  // Regionalportal nur, wenn die Region passt; sonst gar nicht (auch nicht bei dünnem Katalog).
+  if (r['Art'] === 'Regional' && !regionW.some((w) => hit(regel, w) || hit(rest, w))) return null;
+  let score = 0;
+  brancheW.forEach((w) => { if (hit(regel, w)) score += 3; else if (hit(rest, w)) score += 1; });
+  regionW.forEach((w) => { if (hit(regel, w) || hit(rest, w)) score += r['Art'] === 'Regional' ? 3 : 1; });
+  if (dring === 'hoch' && ['Programmatic', 'Social Media', 'Bundle'].includes(r['Art'])) score += 1;
+  const warum = String(r['Empfehlen wenn'] || '').split(/(?<=[.!?])\\s/)[0].trim().slice(0, 200);
+  return {
+    score: score,
+    out: {
+      kanal_id: r.id,
+      name: String(r['Kanal'] || '').trim(),
+      art: r['Art'] || null,
+      laufzeit_tage: r['Laufzeit Tage'] == null ? null : Number(r['Laufzeit Tage']),
+      preis_netto: preis,
+      pitch: String(r['Pitch (1 Satz)'] || '').trim() || null,
+      warum: warum || null,
+      aktion: (() => { const k = pickAktion(acts, { campaign: campaign, portal: portal, pkg: null, channels: [{ id: r.id, art: r['Art'] || null }] }, kmax); return k ? { name: k.name, prozent: k.prozent, gueltig_bis: k.gueltig_bis } : null; })(),
+    },
+  };
+}).filter(Boolean);
+if (!all.length) return [{ json: fail('no_channels', 'Kein passender aktiver Kanal mit Verkaufspreis') }];
+const byRank = (x, y) => (y.score - x.score) || (x.out.preis_netto - y.out.preis_netto);
+const fits = all.filter((c) => budget === null || c.out.preis_netto <= budget).sort(byRank);
+if (!fits.length) {
+  const cheapest = all.slice().sort((x, y) => x.out.preis_netto - y.out.preis_netto)[0].out;
+  return [{ json: ok({ kanaele: [], guenstigster: cheapest, hint: 'Nichts im Budget. Den günstigsten Kanal nennen und fragen, ob das Budget passt.' }) }];
+}
+return [{ json: ok({ kanaele: fits.slice(0, MAX).map((c) => c.out), hint: 'Erst den ersten Kanal mit einem Satz Begründung nennen, die anderen nur auf Nachfrage. Preise sind netto.' }) }];`
+    }
+  },
+  output: [{ json: { ok: true, data: { kanaele: [] } } }]
+});
+
+const note = sticky('## StepSales – Agent-Tools\nVertrag: docs/contracts/tools-webhook.md\n- Auth: Header X-StepSales-Secret (Credential "StepSales Tools Secret")\n- Idempotency-Key = <call_id>:<tool>:<seq> wird zur Datensatz-ID (Angebot-ID, FU-ID, Termin-ID) – Wiederholungen schreiben nichts doppelt\n- Antwort immer {ok, data} oder {ok:false, error}; 400 bei ungültiger Anfrage; 500 bei Systemfehler\n- Preis/Rabatt nur hier, nie im Agenten\n- send_payment_link: nur mit Config.payment_enabled = true und Rechnungsanschrift am Lead; ruft „StepSales – Zahlung“ auf, Stripe verschickt die Rechnung (ADR-0024)\n- save_billing_address: bestätigte Rechnungsanschrift am Lead (ADR-0025)', [webhookTrigger, validate], { color: 4 });
+
+export default workflow('stepsales-agent-tools', 'StepSales – Agent-Tools')
+  .add(webhookTrigger)
+  .to(validate)
+  .to(isValid
+    .onTrue(loadConfig.to(getLead.to(findCall.to(routeTool
+      .onCase(0, listPackages.to(packagesResult.to(respond)))
+      .onCase(1, qualifyPrepare.to(qualifyUpdate.to(qualifyResult.to(respond))))
+      .onCase(2, offerFindExisting.to(offerFindPackage.to(offerFindChannels.to(offerFindActions.to(offerDecide.to(offerRoute
+        .onCase(0, offerCreate.to(offerLeadPayload.to(offerUpdateLead.to(offerResult.to(respond)))))
+        .onCase(1, offerResult)))))))
+      .onCase(3, fuFindOffer.to(fuPackages.to(fuPrepare.to(fuCanSend
+        .onTrue(fuSendMail.to(fuOfferSent
+          .onTrue(fuOfferPayload.to(fuUpdateOffer.to(fuResult.to(respond))))
+          .onFalse(fuResult)))
+        .onFalse(fuResult)))))
+      .onCase(4, terminFindExisting.to(terminPrepare.to(terminCanCreate
+        .onTrue(terminNeedsCalendar
+          .onTrue(terminCalendar.to(terminBuild))
+          .onFalse(terminBuild))
+        .onFalse(terminResult.to(respond)))))
+      .onCase(5, paymentCheck.to(paymentCanInvoice
+        .onTrue(paymentInvoice.to(paymentResult.to(respond)))
+        .onFalse(paymentResult)))
+      .onCase(6, outcomeDecide.to(outcomeStore
+        .onTrue(outcomeUpsertCall.to(outcomeLeadPayload.to(outcomeUpdateLead.to(outcomeResult.to(respond)))))
+        .onFalse(outcomeResult)))
+      .onCase(7, channelsFindActions.to(listChannels.to(channelsResult.to(respond))))
+      .onCase(8, billingCompute.to(billingCanSave
+        .onTrue(billingUpdate.to(billingResult.to(respond)))
+        .onFalse(billingResult)))))))
+    .onFalse(respondBad))
+  .add(outcomeUpdateLead)
+  .to(outcomeRefill)
+  .add(terminBuild)
+  .to(terminCreate.to(terminLeadPayload.to(terminUpdateLead.to(terminHasEmail
+    .onTrue(terminMailInput.to(terminSendMail.to(terminResult)))
+    .onFalse(terminResult)))))
+  .add(note)
+  .group('Gemeinsame Daten', [loadConfig, getLead, findCall], { description: 'Config, Lead und Anruf (Call-ID) einmal je Aufruf lesen.' })
+  .group('get_packages', [listPackages, packagesResult], { description: 'Aktive Pakete aus Airtable, sortiert; Rabattgrenze in Prozent.' })
+  .group('kanaele_empfehlen', [channelsFindActions, listChannels, channelsResult], { description: 'Höchstens 3 aktive Kanäle; Preis = Kanäle.Verkaufspreis netto (#460); Einkauf verlässt den Node nie.' })
+  .group('qualify_lead', [qualifyPrepare, qualifyUpdate, qualifyResult], { description: 'Nur genannte Felder ändern, Score wie v1, kein Status-Downgrade.' })
+  .group('create_offer', [offerFindExisting, offerFindPackage, offerFindChannels, offerFindActions, offerDecide, offerRoute, offerCreate, offerLeadPayload, offerUpdateLead, offerResult], { description: 'Paket oder Kanal-Positionen (kanal_ids), Rabatt ≤ Max, Begründung Pflicht, Endpreis serverseitig, Angebot-ID = Idempotency-Key.' })
+  .group('send_followup', [fuFindOffer, fuPackages, fuPrepare, fuCanSend, fuSendMail, fuOfferSent, fuOfferPayload, fuUpdateOffer, fuResult], { description: 'Angebot/Recap/Material über Mail senden; Angebot danach auf sent.' })
+  .group('schedule_second_call', [terminFindExisting, terminPrepare, terminCanCreate, terminNeedsCalendar, terminCalendar, terminBuild, terminCreate, terminLeadPayload, terminUpdateLead, terminHasEmail, terminMailInput, terminSendMail, terminResult], { description: 'Slot in Anrufzeiten prüfen, Kalender, Termin, Lead, optional Bestätigungsmail.' })
+  .group('send_payment_link', [paymentCheck, paymentCanInvoice, paymentInvoice, paymentResult], { description: 'Freischaltung, DNC und Rechnungsanschrift prüfen; Rechnung über „StepSales – Zahlung“, Stripe verschickt sie.' })
+  .group('save_billing_address', [billingCompute, billingCanSave, billingUpdate, billingResult], { description: 'Bestätigte Rechnungsanschrift am Lead speichern; unvollständig oder unbestätigt wird abgelehnt.' })
+  // „Outcome: refill lines“ steht außerhalb der Gruppe: n8n verlangt je Gruppe genau einen Eingang und einen Ausgang. Mit dem Node wäre „Outcome: update lead“ ein innerer Knoten mit Kante nach außen (zu „Outcome result“); n8n lehnt das ab (2026-12-02).
+  .group('log_call_outcome', [outcomeUpsertCall, outcomeLeadPayload, outcomeUpdateLead], { description: 'Ein Ergebnis je Call-ID; Lead-Status, DNC und nächster Wählversuch.' });
