@@ -27,7 +27,13 @@ from stepsales_agent.hormones import (
     guide_tables,
 )
 from stepsales_agent.inbound import InboundAgent, InboundState
-from stepsales_agent.prompts import backend_instructions, combined_instructions, voice_instructions
+from stepsales_agent.prompts import (
+    HORMONE_DELEGATE_BACKEND,
+    HORMONE_DELEGATE_VOICE,
+    backend_instructions,
+    combined_instructions,
+    voice_instructions,
+)
 from stepsales_agent.sales_agent import CallState, SalesAgent
 from stepsales_agent.session_tags import end_tags, start_tags
 from stepsales_agent.web_test import FakeInboundClient, default_metadata
@@ -347,6 +353,34 @@ def test_prompt_sections_when_on() -> None:
     for situation in SITUATIONS:
         assert f"- {situation}:" in backend
     assert "update_hormones" in combined_instructions(on, make_settings("gemini"))
+
+
+def test_hormone_delegate_reminder_only_when_on() -> None:
+    """#19: GPT-Live Voice sieht die Tools nicht; ohne explizite Erinnerung bleibt
+    ``update_hormones`` bei einer schlimmen Nachricht oft aus, und das Backend setzt
+    kein Profil Anteilnahme (kein Verkauf). Aus wenn das Modul aus ist."""
+    s = make_settings()
+    on = parse_metadata(make_metadata(hormones_enabled=True), room_name=ROOM)
+    off = parse_metadata(make_metadata(), room_name=ROOM)
+    voice_on = voice_instructions(on, s)
+    voice_off = voice_instructions(off, s)
+    backend_on = backend_instructions(s, hormones=True)
+    backend_off = backend_instructions(s)
+
+    assert HORMONE_DELEGATE_VOICE in voice_on
+    assert voice_on.index("# Gesprächslage") < voice_on.index(HORMONE_DELEGATE_VOICE)
+    assert "Todesfall" in HORMONE_DELEGATE_VOICE
+    assert "früher melden als später" in HORMONE_DELEGATE_VOICE
+    assert HORMONE_DELEGATE_VOICE not in voice_off
+    assert "früher melden als später" not in voice_off
+
+    assert HORMONE_DELEGATE_BACKEND in backend_on
+    assert "schlechte_nachricht" in HORMONE_DELEGATE_BACKEND
+    assert "nur andeutet oder übergeht" in HORMONE_DELEGATE_BACKEND
+    assert HORMONE_DELEGATE_BACKEND not in backend_off
+    assert "nur andeutet oder übergeht" not in backend_off
+    assert HORMONE_DELEGATE_BACKEND in combined_instructions(on, make_settings("gemini"))
+    assert HORMONE_DELEGATE_BACKEND not in combined_instructions(off, make_settings("gemini"))
 
 
 def test_inbound_lookup_flag_not_passed_to_model() -> None:

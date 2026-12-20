@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung:
 
 ## [Unreleased]
 
+### Added
+- Tests (2026-12-20, nur Tests): GPT-Live-Hormon-Delegation im Voice- und Backend-Prompt (#19), Default-Backend-Modell `gpt-6-luna` samt Secret-Override und Übergabe an `DuplexModel` (#13), GPT-Live-Policies (kein Raten während der Delegation, sofortiger Abbruch bei Stopp/Moment, #10), Inbound-Nudge mit KI-Offenlegung (#11/#14).
+
 ### Changed
 - #529 (2026-12-19, nur Quelltext, nicht in n8n und Cloudflare): Ein ungültiger Eintrag in `Config.call_days` (keine Zahl von 1 bis 7) stoppt das Wählen mit Fehler statt still; Voice Control zeigt „Config-Fehler“ mit Grund `call_days_invalid`.
 - #556 (2026-12-18, nicht deployt; Entscheidung Denis 23:14 Uhr): Startsperre aus #549 entfernt. Der Agent startet mit dem OpenAI-Weg auch ohne EU-Endpunkt, wenn echte Anrufe möglich sind. Die Regel „echte Anrufe erst nach geklärtem AVV“ gilt organisatorisch weiter (#550, #553).

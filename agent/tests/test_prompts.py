@@ -138,6 +138,30 @@ def test_opening_nudge_demands_ai_disclosure() -> None:
 
     text = OPENING_NUDGE.format(situation="x")
     assert "KI-Assistentin" in text and "Nichts ankündigen" in text
+    assert "nichts delegieren" in text
+    assert "richtigen Person" in text
+
+
+def test_inbound_nudge_demands_ai_disclosure_and_forbids_delegation() -> None:
+    # #11/#14: warmer Einstieg darf KI-Offenlegung und Verkaufsverbot vor Zuordnung nicht ersetzen
+    from stepsales_agent.main import INBOUND_NUDGE
+
+    assert "KI-Assistentin" in INBOUND_NUDGE
+    assert "Nichts ankündigen" in INBOUND_NUDGE and "nichts delegieren" in INBOUND_NUDGE
+    assert "Marke" in INBOUND_NUDGE
+
+
+def test_gptlive_policies_forbid_guessing_and_require_immediate_stop(call_ctx) -> None:
+    """#10: Voice-Modell darf Preise/Pakete nicht raten, während das Backend arbeitet,
+    und muss bei Unterbrechung bzw. Stopp/Moment abbrechen."""
+    text = voice_instructions(call_ctx, make_settings(), NOW)
+    assert "Backchannel policy:" in text
+    assert "Interruption policy:" in text
+    assert "Delegation policy:" in text
+    assert "nie ein Ergebnis, während du auf das Backend wartest" in text
+    assert "Pakete/Preise/Kanäle" in text
+    assert "brich ohne Kommentar ab" in text
+    assert "Stopp" in text and "Moment" in text
 
 
 def test_opening_without_job_title_still_discloses_ai() -> None:

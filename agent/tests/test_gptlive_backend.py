@@ -7,13 +7,14 @@ import dataclasses
 import pytest
 from conftest import make_settings
 
-from stepsales_agent.config import DEFAULT_MODELS, ConfigError, load_settings
+from stepsales_agent.config import DEFAULT_BACKEND_MODEL, DEFAULT_MODELS, ConfigError, load_settings
 from stepsales_agent.models import build_llm
 
 
 def _env(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
     for key in (
         "STEPSALES_GPTLIVE_BACKEND",
+        "STEPSALES_GPTLIVE_BACKEND_MODEL",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "LIVEKIT_SIP_OUTBOUND_TRUNK_ID",
@@ -138,3 +139,61 @@ def test_openai_model_id_strips_inference_prefix() -> None:
     assert openai_model_id("openai/gpt-live-1") == "gpt-live-1"
     assert openai_model_id("gpt-live-1") == "gpt-live-1"
     assert openai_model_id("openai/gpt-live-1.1") == "gpt-live-1.1"
+
+
+def test_default_backend_model_is_gpt_6_luna(monkeypatch) -> None:
+    # #13: Responses-Modell für GPT-Live; ohne Secret gilt der Default, nicht der SDK-Fallback
+    _env(monkeypatch, STEPSALES_VARIANT="gptlive", OPENAI_API_KEY="sk-test-not-real")
+    settings = load_settings()
+    assert DEFAULT_BACKEND_MODEL == "gpt-6-luna"
+    assert settings.backend_model == "gpt-6-luna"
+
+
+def test_empty_backend_model_secret_keeps_the_default(monkeypatch) -> None:
+    _env(
+        monkeypatch,
+        STEPSALES_VARIANT="gptlive",
+        OPENAI_API_KEY="sk-test-not-real",
+        STEPSALES_GPTLIVE_BACKEND_MODEL="   ",
+    )
+    assert load_settings().backend_model == DEFAULT_BACKEND_MODEL
+
+
+def test_backend_model_secret_overrides_default(monkeypatch) -> None:
+    _env(
+        monkeypatch,
+        STEPSALES_VARIANT="gptlive",
+        OPENAI_API_KEY="sk-test-not-real",
+        STEPSALES_GPTLIVE_BACKEND_MODEL="gpt-6-sol",
+    )
+    assert load_settings().backend_model == "gpt-6-sol"
+
+
+def test_gemini_has_no_gptlive_backend_model(monkeypatch) -> None:
+    _env(
+        monkeypatch,
+        STEPSALES_VARIANT="gemini",
+        STEPSALES_GPTLIVE_BACKEND_MODEL="gpt-6-sol",
+    )
+    assert load_settings().backend_model is None
+
+
+def test_duplex_model_receives_backend_model(monkeypatch) -> None:
+    from livekit.agents import inference as _inference
+
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_SECRET", raising=False)
+    monkeypatch.setenv("LIVEKIT_API_KEY", "fiktiv-kein-echter-key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "fiktiv-kein-echtes-secret")
+    settings = dataclasses.replace(
+        make_settings(),
+        variant="gptlive",
+        model=DEFAULT_MODELS["gptlive"],
+        voice="marin",
+        gptlive_backend="openai",
+        backend_model="gpt-6-luna",
+    )
+    model = build_llm(settings, "backend")
+    assert isinstance(model, _inference.DuplexModel)
+    assert model._opts.responses["instructions"] == "backend"
+    assert model._opts.responses["model"] == "gpt-6-luna"
